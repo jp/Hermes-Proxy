@@ -2,9 +2,12 @@
   "name": "hermes-proxy",
   "version": "1.0.0",
   "description": "Hermes Proxy desktop app",
-  "main": "electron/dist/main.js",
+  "main": "electron/dist/electron/src/main.js",
+  "bin": {
+    "hermes": "bin/hermes.js"
+  },
   "scripts": {
-    "dev": "concurrently \"vite\" \"npm:electron:watch\" \"wait-on http://localhost:5174 && wait-on electron/dist/main.js && electron .\"",
+    "dev": "concurrently \"vite\" \"npm:electron:watch\" \"wait-on http://localhost:5174 && wait-on electron/dist/electron/src/main.js && electron .\"",
     "vite": "vite",
     "build": "vite build && npm run electron:build",
     "dist": "npm run build && electron-builder",
@@ -51,6 +54,7 @@
     "files": [
       "dist/**",
       "electron/**",
+      "bin/**",
       "src/images/icon.png",
       "package.json"
     ],

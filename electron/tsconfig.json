@@ -3,14 +3,21 @@
     "target": "ES2020",
     "module": "CommonJS",
     "moduleResolution": "Node",
-    "rootDir": "src",
+    "rootDir": "..",
     "outDir": "dist",
     "strict": true,
     "esModuleInterop": true,
     "forceConsistentCasingInFileNames": true,
     "skipLibCheck": true,
     "resolveJsonModule": true,
-    "types": ["node"]
+    "types": [
+      "node"
+    ]
   },
-  "include": ["src/**/*.ts", "src/types/**/*.d.ts"]
+  "include": [
+    "src/**/*.ts",
+    "src/types/**/*.d.ts",
+    "../src/utils/filter.ts",
+    "../src/utils/findings.ts"
+  ]
 }

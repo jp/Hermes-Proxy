@@ -25,7 +25,7 @@ const resolveReplayUrl = (entry: ProxyEntry, overrideUrl?: string) => {
 };
 
 export const repeatEntryRequest = (entry: ProxyEntry, overrides: RepeatRequestOverrides = {}) =>
-  new Promise<boolean>((resolve, reject) => {
+  new Promise<ProxyEntry>((resolve, reject) => {
     const url = resolveReplayUrl(entry, overrides.url);
     const isHttps = url.protocol === 'https:';
     const transport = isHttps ? https : http;
@@ -62,28 +62,26 @@ export const repeatEntryRequest = (entry: ProxyEntry, overrides: RepeatRequestOv
       res.on('end', () => {
         const responseEndAt = Date.now();
         const responseBody = Buffer.concat(responseChunks);
-        broadcastEntry(
-          buildEntry({
-            target: url,
-            request: {
-              method,
-              headers: replayHeaders,
-              httpVersion: entry.requestHttpVersion?.replace('HTTP/', '') || '1.1',
-            },
-            status: res.statusCode,
-            responseHeaders: res.headers,
-            requestBody: requestBodyBuffer,
-            responseBody,
-            responseHttpVersion: res.httpVersion,
-            durationMs: Date.now() - startedAt,
-            requestStartAt: startedAt,
-            requestEndAt: requestEndAt ?? startedAt,
-            responseStartAt: responseStartAt ?? responseEndAt,
-            responseEndAt,
-          }),
-          { force: true },
-        );
-        resolve(true);
+        const replayed = buildEntry({
+          target: url,
+          request: {
+            method,
+            headers: replayHeaders,
+            httpVersion: entry.requestHttpVersion?.replace('HTTP/', '') || '1.1',
+          },
+          status: res.statusCode,
+          responseHeaders: res.headers,
+          requestBody: requestBodyBuffer,
+          responseBody,
+          responseHttpVersion: res.httpVersion,
+          durationMs: Date.now() - startedAt,
+          requestStartAt: startedAt,
+          requestEndAt: requestEndAt ?? startedAt,
+          responseStartAt: responseStartAt ?? responseEndAt,
+          responseEndAt,
+        });
+        broadcastEntry(replayed, { force: true });
+        resolve(replayed);
       });
     });
     req.on('finish', () => {

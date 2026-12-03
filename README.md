@@ -63,6 +63,15 @@ A free, open-source desktop intercepting proxy for debugging APIs, mobile apps, 
 - Export all or selected requests as HAR, import HAR files
 - Delete individual requests or clear the whole session
 
+**Analyse**
+- Findings tab: passive security checks on everything captured, with nothing extra sent. Covers credentials over HTTP, mixed content, session cookie flags, CORS, missing or weak security headers and CSP, leaked API keys and private keys, JWT weaknesses (`alg: none`, no expiry, long lifetimes), tokens in URLs, SQL errors, stack traces, exposed files (`.env`, `.git`, backups, actuator), directory listings and source maps
+- Leads to test by hand: reflected parameters (XSS), redirects driven by a parameter (open redirect), authenticated requests addressing objects by ID (IDOR), admin and API docs endpoints, server errors
+- Findings are grouped by check, host and subject (cookie, parameter, path template); open the affected requests in one click, mark issues reviewed, or copy a Markdown report
+- Risk column in the traffic table, and `finding:` / `severity:` filter terms
+
+**Automate**
+- `hermes` command-line client for scripts and AI agents: start the proxy without a window, run a command through it, list / inspect / wait for / replay requests, add rules, read findings. See [Command line](#command-line-for-scripts-and-ai-agents)
+
 ## Getting started
 
 ### Install
@@ -143,6 +152,8 @@ Type in the filter bar at the bottom of the traffic list (<kbd>⌘/Ctrl</kbd>+<k
 | `host:*.example.com` | Host, with `*` wildcards (substring match without them) |
 | `path:/v2/cart` | Path and query string |
 | `type:json` | Response content type |
+| `finding:any` · `finding:cors` · `finding:jwt` | Requests with a security finding, by check id or category (`transport`, `cookies`, `cors`, `headers`, `secrets`, `tokens`, `disclosure`, `attack-surface`) |
+| `severity:medium` | Requests with a finding of at least this severity (`high`, `medium`, `low`, `info`) |
 | `-host:cdn.example.com` | Prefix any term with `-` to exclude it |
 
 Example: `method:POST status:>=400 -host:telemetry` shows failed writes, ignoring telemetry.
@@ -170,6 +181,48 @@ Rules are checked top to bottom and the **first enabled rule that matches** is a
 
 Actions: **Wait before continuing** (add latency), **Override headers**, **Override response** (status, headers, body), or **Close connection**. Rules are saved automatically and can be exported/imported as JSON to share with your team.
 
+## Command line (for scripts and AI agents)
+
+`hermes` drives a running Hermes Proxy from a terminal. It is meant for scripts and for coding agents (Claude Code, Codex, Cursor...): output is compact by default, every command takes `--json`, and bodies are only sent when asked for.
+
+From a source checkout:
+
+```bash
+npm install && npm run electron:build
+npm link            # puts `hermes` on your PATH (or call ./bin/hermes.js directly)
+```
+
+A typical loop:
+
+```bash
+hermes start                                  # proxy in the background, no window (uses the open app if there is one)
+hermes run -- curl https://api.example.com/v2/cart     # proxy + CA variables set for that command only
+eval "$(hermes env)"                          # ...or for the whole shell
+
+hermes requests host:api.example.com --no-static --since 5m
+# 66b49a5d 11:05:11 200 POST https://api.example.com/v2/cart  [application/json, 371B, 68ms]
+
+hermes request 66b49a5d                       # headers, bodies (first 4000 characters), findings
+hermes request 66b49a5d --response-body | jq .   # the full body, nothing else
+hermes replay 66b49a5d -H "Authorization: Bearer other" --body '{"qty":2}'
+
+hermes wait method:POST path:/v2/checkout --timeout 60   # blocks until it happens; exit code 124 on timeout
+hermes rules add --host api.example.com --url /v2/cart --respond 500 --respond-body '{"error":"boom"}'
+hermes findings --severity medium
+hermes export session.har status:>=400
+hermes stop
+```
+
+Filters use the same [syntax](#filter-syntax) as the app, as plain arguments. `hermes --help` lists every command and `hermes rules --help` the rule options. Exit codes: `0` ok, `1` error, `2` usage, `3` Hermes Proxy is not running, `124` wait timed out.
+
+The CLI talks to the app over a Unix socket in `~/.hermes-proxy/` (a named pipe on Windows) that only your user can open. Nothing is exposed on the network, but keep in mind that anything able to run `hermes` as you can read captured traffic, credentials included. With the app open, the CLI and the window show the same session: requests replayed or rules added from the command line appear in the UI.
+
+To let an agent know about it, add a line such as this to your `CLAUDE.md` / `AGENTS.md`:
+
+```
+To inspect HTTP(S) traffic, use the `hermes` CLI (run `hermes --help` first). Start with `hermes start`, run the program under test with `hermes run -- <command>`, then `hermes requests` / `hermes request <id>`.
+```
+
 ## Development
 
 ```bash
@@ -187,7 +240,9 @@ Pushing a git tag builds macOS, Windows and Linux binaries in GitHub Actions.
 ```
 electron/
   preload.js          IPC bridge exposed to the renderer as window.electronAPI
-  src/main/           Main process: proxy (mockttp), CA, rules, HAR, replay, menus
+  src/main/           Main process: proxy (mockttp), CA, rules, HAR, replay, menus, control API
+  src/cli.ts          The `hermes` command-line client (talks to the control API)
+bin/hermes.js         Launcher for the CLI
 src/
   features/traffic/   Traffic list, request/response inspector, request editor
   features/rules/     Rules editor
