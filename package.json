@@ -72,13 +72,13 @@
     }
   },
   "overrides": {
-    "tar": "^7.5.4",
+    "tar": "^8.1.1",
     "basic-ftp": "^6.2.6",
     "@electron/universal": {
-      "minimatch": "^11.0.1"
+      "minimatch": "^11.0.10"
     },
     "app-builder-lib": {
-      "minimatch": "^11.0.1"
+      "minimatch": "^11.0.10"
     }
   }
 }
