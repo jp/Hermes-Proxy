@@ -572,3 +572,71 @@ describe('App rules interactions', () => {
     expect(loadRules).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('App findings', () => {
+  const vulnerable = {
+    id: 'vuln-1',
+    method: 'GET',
+    status: 200,
+    protocol: 'https:',
+    host: 'shop.example.com',
+    path: '/account',
+    query: '',
+    requestHeaders: {},
+    responseHeaders: {
+      'content-type': 'application/json',
+      'access-control-allow-origin': 'null',
+      'set-cookie': ['session=abcdefghijklmnop; Path=/'],
+    },
+    requestBody: '',
+    responseBody: '{}',
+  };
+  const clean = { ...vulnerable, id: 'clean-1', host: 'cdn.example.com', path: '/logo', responseHeaders: {} };
+
+  beforeEach(() => {
+    window.localStorage.clear();
+    window.electronAPI = buildElectronApi({ getHistory: () => Promise.resolve([clean, vulnerable]) });
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it('lists findings, opens the affected request and filters traffic by finding', async () => {
+    render(<App />);
+    const user = userEvent.setup();
+
+    const findingsTab = await screen.findByRole('button', { name: /findings/i });
+    // High and medium issues: null origin, missing Secure, missing HttpOnly.
+    await waitFor(() => expect(findingsTab).toHaveTextContent('3'));
+    await user.click(findingsTab);
+
+    expect(screen.getByRole('button', { name: /high 1/i })).toBeInTheDocument();
+    const issue = screen.getByRole('button', { name: /cors allows the "null" origin/i });
+    await user.click(issue);
+    expect(screen.getByText(/Sandboxed iframes/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /show in traffic/i }));
+    expect(screen.getByPlaceholderText(/filter/i)).toHaveValue('finding:cors-null-origin host:shop.example.com');
+    await waitFor(() => expect(document.querySelectorAll('tbody tr[data-entry-id]').length).toBe(1));
+    expect(document.querySelector('tbody tr[data-entry-id="vuln-1"] .severity-high')).toBeInTheDocument();
+  });
+
+  it('opens a request from an occurrence and hides reviewed issues', async () => {
+    render(<App />);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: /findings/i }));
+    await user.click(await screen.findByRole('button', { name: /cors allows the "null" origin/i }));
+
+    await user.click(screen.getByRole('button', { name: /mark reviewed/i }));
+    expect(screen.queryByRole('button', { name: /cors allows the "null" origin/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /high 0/i })).toBeInTheDocument();
+
+    await user.click(screen.getByLabelText(/show reviewed/i));
+    await user.click(screen.getByRole('button', { name: /session cookie without secure/i }));
+    await user.click(screen.getByTitle(/open this request in intercept/i));
+    await waitFor(() =>
+      expect(document.querySelector('tbody tr[data-entry-id="vuln-1"]')).toHaveAttribute('aria-selected', 'true'),
+    );
+  });
+});

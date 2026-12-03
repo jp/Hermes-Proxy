@@ -4,9 +4,11 @@ import logo from '../../images/logo.png';
 type SidebarProps = {
   activeTab: string;
   onTabChange: (tab: string) => void;
+  /** Open high and medium findings, shown as a badge. */
+  findingsCount?: number;
 };
 
-function Sidebar({ activeTab, onTabChange }: SidebarProps) {
+function Sidebar({ activeTab, onTabChange, findingsCount = 0 }: SidebarProps) {
   return (
     <aside className="sidebar">
       <img className="brand-logo" src={logo} alt="Hermes Proxy logo" />
@@ -18,6 +20,20 @@ function Sidebar({ activeTab, onTabChange }: SidebarProps) {
           <i className="fa-solid fa-satellite-dish"></i>
         </span>
         <span className="label">Intercept</span>
+      </button>
+      <button
+        className={`nav-item ${activeTab === 'findings' ? 'active' : ''}`}
+        onClick={() => onTabChange('findings')}
+      >
+        <span className="icon" aria-hidden="true">
+          <i className="fa-solid fa-shield-halved"></i>
+        </span>
+        <span className="label">Findings</span>
+        {findingsCount > 0 && (
+          <span className="nav-badge" title={`${findingsCount} open high or medium findings`}>
+            {findingsCount}
+          </span>
+        )}
       </button>
       <button
         className={`nav-item ${activeTab === 'setup' ? 'active' : ''}`}

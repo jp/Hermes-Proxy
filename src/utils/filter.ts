@@ -1,5 +1,6 @@
 import type { ProxyEntry } from '../types';
 import { getHeaderValue, headersToText } from './http';
+import { CHECKS, findingMatches, getEntryFindings, isSeverity, severityRank } from './findings';
 
 /**
  * Traffic filter syntax (space-separated terms, all must match):
@@ -10,10 +11,12 @@ import { getHeaderValue, headersToText } from './http';
  *   host:*.example.com host, `*` wildcard; without a wildcard it is a substring match
  *   path:/api          path + query, same wildcard rules as host
  *   type:json          response content-type substring
+ *   finding:cors       entries with a security finding (check id or category; finding:any for all)
+ *   severity:medium    entries with a finding of at least this severity (high, medium, low, info)
  *   -term              negates any of the above, e.g. -host:gstatic.com
  */
 
-export type FilterField = 'method' | 'status' | 'host' | 'path' | 'type';
+export type FilterField = 'method' | 'status' | 'host' | 'path' | 'type' | 'finding' | 'severity';
 
 export interface FilterTerm {
   field: FilterField | null;
@@ -36,6 +39,10 @@ const FIELD_ALIASES: Record<string, FilterField> = {
   type: 'type',
   mime: 'type',
   t: 'type',
+  finding: 'finding',
+  f: 'finding',
+  severity: 'severity',
+  sev: 'severity',
 };
 
 const tokenize = (input: string) => {
@@ -144,6 +151,14 @@ const matchTerm = (entry: ProxyEntry, term: FilterTerm) => {
       return matchText(`${entry.path || ''}${entry.query || ''}`, term.value);
     case 'type':
       return matchText(getHeaderValue(entry.responseHeaders, 'content-type'), term.value);
+    case 'finding':
+      return getEntryFindings(entry).some((finding) => findingMatches(finding, term.value));
+    case 'severity': {
+      const value = term.value.toLowerCase();
+      if (!isSeverity(value)) return false;
+      const minimum = severityRank(value);
+      return getEntryFindings(entry).some((finding) => severityRank(CHECKS[finding.checkId].severity) >= minimum);
+    }
     default:
       return getHaystack(entry).includes(term.value.toLowerCase());
   }

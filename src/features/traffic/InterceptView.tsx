@@ -11,6 +11,7 @@ import {
   type ColumnKey,
   type SortState,
 } from '../../utils/columns';
+import { CHECKS, getEntryFindings, getEntryMaxSeverity } from '../../utils/findings';
 import { loadPreference, savePreference } from '../../utils/storage';
 import type { ProxyEntry, RequestHeaderDraft, WebSocketFrame } from '../../types';
 
@@ -100,6 +101,8 @@ const FILTER_HELP = [
   '  host:*.api.com  host, * as wildcard',
   '  path:/v1/       path and query',
   '  type:json       response content type',
+  '  finding:cors    security finding (finding:any for all)',
+  '  severity:medium finding of at least this severity',
   '  -term           exclude, e.g. -host:gstatic.com',
 ].join('\n');
 
@@ -118,6 +121,19 @@ const formatTime = (timestamp: ProxyEntry['timestamp']) =>
         hour12: false,
       })
     : '—';
+
+function RiskCell({ entry }: { entry: ProxyEntry }) {
+  const severity = getEntryMaxSeverity(entry);
+  if (!severity) return <td className="col-muted">—</td>;
+  const titles = Array.from(new Set(getEntryFindings(entry).map((finding) => CHECKS[finding.checkId].title)));
+  return (
+    <td>
+      <span className={`pill severity severity-${severity}`} title={titles.join('\n')}>
+        {severity}
+      </span>
+    </td>
+  );
+}
 
 const TrafficRow = React.memo(function TrafficRow({
   entry,
@@ -149,6 +165,7 @@ const TrafficRow = React.memo(function TrafficRow({
           </span>
         </td>
       )}
+      {visibleColumns.risk && <RiskCell entry={entry} />}
       {visibleColumns.host && <td title={entry.host}>{entry.host}</td>}
       {visibleColumns.path && <td title={entry.path}>{entry.path}</td>}
       {visibleColumns.query && <td title={entry.query || undefined}>{entry.query || '—'}</td>}

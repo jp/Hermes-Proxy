@@ -3,6 +3,7 @@ import Prism from 'prismjs';
 import 'prismjs/components/prism-json';
 import 'prismjs/components/prism-markup';
 import InterceptView from './features/traffic/InterceptView';
+import FindingsView from './features/findings/FindingsView';
 import RulesView from './features/rules/RulesView';
 import SetupView from './features/setup/SetupView';
 import Sidebar from './features/sidebar/Sidebar';
@@ -24,6 +25,7 @@ import {
 } from './utils/http';
 import { createRule } from './utils/rules';
 import { isStaticAsset, matchesFilter, parseFilter } from './utils/filter';
+import { collectIssues, severityRank } from './utils/findings';
 import { nextSort, sortEntries, type ColumnKey, type SortState } from './utils/columns';
 import { loadPreference, savePreference } from './utils/storage';
 import type { CaCertificateDetails, PerformanceData, ProxyEntry, ProxySettings, RequestHeaderDraft, Rule } from './types';
@@ -34,6 +36,8 @@ const MAX_ENTRIES = 5000;
 const isSplitPercent = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value >= 25 && value <= 75;
 const isBoolean = (value: unknown): value is boolean => typeof value === 'boolean';
+const isStringArray = (value: unknown): value is string[] =>
+  Array.isArray(value) && value.every((item) => typeof item === 'string');
 
 function App() {
   const [entries, setEntries] = useState<ProxyEntry[]>([]);
@@ -60,6 +64,9 @@ function App() {
   const [requestUrlDraft, setRequestUrlDraft] = useState('');
   const [requestHeadersDraft, setRequestHeadersDraft] = useState<RequestHeaderDraft[]>([]);
   const [rules, setRules] = useState<Rule[]>([]);
+  const [reviewedIssueKeys, setReviewedIssueKeys] = useState<string[]>(() =>
+    loadPreference('reviewedFindings', [], isStringArray),
+  );
   const [proxyHost, setProxyHost] = useState('localhost');
   const [proxyPort, setProxyPort] = useState(8000);
   const [listenOnAllInterfaces, setListenOnAllInterfaces] = useState(true);
@@ -227,6 +234,28 @@ function App() {
   useEffect(() => {
     savePreference('hideStatic', hideStatic);
   }, [hideStatic]);
+
+  useEffect(() => {
+    savePreference('reviewedFindings', reviewedIssueKeys);
+  }, [reviewedIssueKeys]);
+
+  // Findings are cached per entry, so this only analyses new or changed requests.
+  const deferredEntries = useDeferredValue(entries);
+  const issues = useMemo(() => collectIssues(deferredEntries), [deferredEntries]);
+  const openSeriousIssueCount = useMemo(() => {
+    const reviewed = new Set(reviewedIssueKeys);
+    return issues.filter((issue) => !reviewed.has(issue.key) && severityRank(issue.check.severity) >= severityRank('medium'))
+      .length;
+  }, [issues, reviewedIssueKeys]);
+
+  const handleToggleReviewedIssue = useCallback((key: string) => {
+    setReviewedIssueKeys((prev) => (prev.includes(key) ? prev.filter((item) => item !== key) : [...prev, key]));
+  }, []);
+
+  const handleShowFindingInTraffic = useCallback((filter: string) => {
+    setFilterText(filter);
+    setActiveTab('intercept');
+  }, []);
 
   const handleTableScroll = () => {
     const el = tableRef.current;
@@ -869,7 +898,7 @@ function App() {
 
   return (
     <div className="shell">
-      <Sidebar activeTab={activeTab} onTabChange={setActiveTab} />
+      <Sidebar activeTab={activeTab} onTabChange={setActiveTab} findingsCount={openSeriousIssueCount} />
 
       {activeTab === 'intercept' && (
         <InterceptView
@@ -942,6 +971,16 @@ function App() {
             if (!selected || selected.kind === 'websocket') return;
             window.electronAPI?.openRequestEditor?.(selected.id);
           }}
+        />
+      )}
+
+      {activeTab === 'findings' && (
+        <FindingsView
+          issues={issues}
+          reviewedKeys={reviewedIssueKeys}
+          onToggleReviewed={handleToggleReviewedIssue}
+          onInspectEntry={handleInspectEntry}
+          onShowInTraffic={handleShowFindingInTraffic}
         />
       )}
 

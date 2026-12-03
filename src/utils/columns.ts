@@ -1,14 +1,16 @@
 import type { ProxyEntry } from '../types';
 import { getHeaderValue } from './http';
+import { getEntryMaxSeverity, severityRank } from './findings';
 
-export type ColumnKey = 'time' | 'method' | 'status' | 'host' | 'path' | 'query' | 'type' | 'size' | 'duration';
+export type ColumnKey = 'time' | 'method' | 'status' | 'risk' | 'host' | 'path' | 'query' | 'type' | 'size' | 'duration';
 
-export const COLUMN_ORDER: ColumnKey[] = ['time', 'method', 'status', 'host', 'path', 'query', 'type', 'size', 'duration'];
+export const COLUMN_ORDER: ColumnKey[] = ['time', 'method', 'status', 'risk', 'host', 'path', 'query', 'type', 'size', 'duration'];
 
 export const COLUMN_LABELS: Record<ColumnKey, string> = {
   time: 'Time',
   method: 'Method',
   status: 'Status',
+  risk: 'Risk',
   host: 'Host',
   path: 'Path',
   query: 'Query',
@@ -21,6 +23,7 @@ export const DEFAULT_VISIBLE_COLUMNS: Record<ColumnKey, boolean> = {
   time: false,
   method: true,
   status: true,
+  risk: true,
   host: true,
   path: true,
   query: true,
@@ -79,6 +82,10 @@ const sortValue = (entry: ProxyEntry, key: ColumnKey): string | number | null =>
       return entry.kind === 'websocket' ? 'WS' : entry.method || '';
     case 'status':
       return typeof entry.status === 'number' ? entry.status : null;
+    case 'risk': {
+      const severity = getEntryMaxSeverity(entry);
+      return severity ? severityRank(severity) : null;
+    }
     case 'host':
       return (entry.host || '').toLowerCase();
     case 'path':
