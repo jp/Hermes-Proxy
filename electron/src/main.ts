@@ -6,6 +6,10 @@ import { loadProxySettings } from './main/settings';
 import { setRules, setProxySettings } from './main/state';
 import { startMitmProxy, stopMitmProxy } from './main/proxy';
 import { closeLaunchedBrowsers } from './main/browser-launcher';
+import { startControlServer, stopControlServer } from './main/control';
+
+// Started by `hermes start`: proxy and control API only, no window and no Dock icon.
+const headless = process.argv.includes('--headless') || process.env.HERMES_HEADLESS === '1';
 
 registerIpcHandlers();
 
@@ -29,7 +33,15 @@ app.whenReady().then(() => {
     console.error('Failed to start MITM proxy', err);
   });
 
-  createMainWindow();
+  startControlServer({ headless }).catch((err) => {
+    console.error('Failed to start control API', err);
+  });
+
+  if (headless) {
+    app.dock?.hide();
+  } else {
+    createMainWindow();
+  }
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
@@ -39,12 +51,13 @@ app.whenReady().then(() => {
 });
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
+  if (process.platform !== 'darwin' && !headless) {
     app.quit();
   }
 });
 
 app.on('before-quit', () => {
   closeLaunchedBrowsers();
+  stopControlServer();
   void stopMitmProxy();
 });

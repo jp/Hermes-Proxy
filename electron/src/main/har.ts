@@ -4,7 +4,7 @@ import { buildEntryFromHar, buildHarEntry } from './entries';
 import { broadcastEntry } from './broadcast';
 import { getEntries, getEntryById } from './state';
 
-const buildHarLog = (entries: ReturnType<typeof buildHarEntry>[]) => ({
+export const buildHarLog = (entries: ReturnType<typeof buildHarEntry>[]) => ({
   log: {
     version: '1.2',
     creator: { name: 'Hermes Proxy', version: app.getVersion() },

@@ -1,6 +1,11 @@
+import { EventEmitter } from 'events';
 import { BrowserWindow } from 'electron';
 import type { ProxyEntry, Rule } from './types';
 import { addEntry, getCaCertPath, getProxyHost, getProxyPort, hasEntry, isCapturePaused, removeEntries } from './state';
+
+/** Emits 'entry' whenever an entry is recorded or updated (used by the control API to wait for traffic). */
+export const entryEvents = new EventEmitter();
+entryEvents.setMaxListeners(0);
 
 /**
  * Records an entry and sends it to every window. While capture is paused, new
@@ -10,6 +15,7 @@ import { addEntry, getCaCertPath, getProxyHost, getProxyPort, hasEntry, isCaptur
 export const broadcastEntry = (entry: ProxyEntry, options: { force?: boolean } = {}) => {
   if (!options.force && isCapturePaused() && !hasEntry(entry.id)) return;
   addEntry(entry);
+  entryEvents.emit('entry', entry);
   BrowserWindow.getAllWindows().forEach((win) => {
     win.webContents.send('proxy-entry', entry);
   });
