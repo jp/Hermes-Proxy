@@ -8,6 +8,8 @@ type SetupViewProps = {
   caDetails: CaCertificateDetails | null;
   onExportCa: () => void;
   listenOnAllInterfaces: boolean;
+  /** Set when "hermes start" chose for this run whether other devices may connect. */
+  listenOverride?: 'local' | 'lan' | null;
   onListenOnAllInterfacesChange: (enabled: boolean) => void;
   maxCaptureBodySizeMb: number;
   onMaxCaptureBodySizeChange: (value: number) => void;
@@ -20,12 +22,16 @@ function SetupView({
   caDetails,
   onExportCa,
   listenOnAllInterfaces,
+  listenOverride = null,
   onListenOnAllInterfacesChange,
   maxCaptureBodySizeMb,
   onMaxCaptureBodySizeChange,
   settingsBusy,
 }: SetupViewProps) {
-  const proxyHost = listenOnAllInterfaces ? '0.0.0.0' : 'localhost';
+  // What the proxy does now, which is not the saved setting when "hermes start" chose for this run.
+  const listensOnAll = listenOverride ? listenOverride === 'lan' : listenOnAllInterfaces;
+  // Not "localhost": many clients try ::1 first, and the proxy only listens on 127.0.0.1.
+  const proxyHost = listensOnAll ? '0.0.0.0' : '127.0.0.1';
   const [maxCaptureBodySizeDraft, setMaxCaptureBodySizeDraft] = React.useState(String(maxCaptureBodySizeMb));
   React.useEffect(() => {
     setMaxCaptureBodySizeDraft(String(maxCaptureBodySizeMb));
@@ -70,14 +76,21 @@ function SetupView({
           <label className="setup-checkbox">
             <input
               type="checkbox"
-              checked={listenOnAllInterfaces}
-              disabled={settingsBusy}
+              checked={listensOnAll}
+              disabled={settingsBusy || Boolean(listenOverride)}
               onChange={(event) => onListenOnAllInterfacesChange(event.target.checked)}
             />
             <span>
               Listen on all interfaces (<code>0.0.0.0</code>) for remote clients
             </span>
           </label>
+          {listenOverride && (
+            <p className="setup-hint">
+              {listenOverride === 'local'
+                ? 'Started with "hermes start": the proxy only accepts this computer. Use "hermes start --lan", or open the app yourself, to accept other devices.'
+                : 'Started with "hermes start --lan": the proxy accepts other devices for this run, whatever is saved here.'}
+            </p>
+          )}
           <label className="setup-field">
             <span>Max captured request/response body size (MB)</span>
             <input
@@ -101,7 +114,7 @@ function SetupView({
             Most tools can be configured to do so by using the above address as an HTTP or HTTPS proxy. You can also
             forcibly reroute traffic using networking tools like <code>iptables</code>.
           </p>
-          <p>Remote clients (e.g. phones) should use this machine&apos;s IP address instead of localhost.</p>
+          <p>Remote clients (e.g. phones) need the box above checked, and this machine&apos;s IP address instead of 127.0.0.1.</p>
           <p>
             <strong>2. Trust the certificate authority</strong>
             <br />

@@ -257,6 +257,16 @@ describe('findings: secrets and tokens', () => {
     const shortLived = jwt({ alg: 'RS256' }, { iat: 1_700_000_000, exp: 1_700_003_600 });
     expect(checkIds(entry({ requestHeaders: { authorization: `Bearer ${shortLived}` } }))).toEqual([]);
   });
+
+  it('finds a JWT wherever a token can start, but not inside a longer token', () => {
+    const token = jwt({ alg: 'HS256' }, { sub: '1' });
+    const sent = (body: string) => checkIds(entry({ responseBody: body }));
+    expect(sent(`{"token":"${token}"}`)).toEqual(['jwt-no-expiry']);
+    expect(sent(`token=${token}&next=/`)).toEqual(['jwt-no-expiry']);
+    expect(sent(`first line\n${token}`)).toEqual(['jwt-no-expiry']);
+    expect(sent(`abc-${token}`)).toEqual([]);
+    expect(sent(`abc_${token}`)).toEqual([]);
+  });
 });
 
 describe('findings: disclosure', () => {
@@ -270,6 +280,43 @@ describe('findings: disclosure', () => {
     expect(
       checkIds(entry({ responseBody: 'java.lang.NullPointerException\n\tat com.acme.Api.get(Api.java:42)' })),
     ).toEqual(['stack-trace']);
+    expect(
+      checkIds(
+        entry({
+          responseBody:
+            'System.NullReferenceException\r\n   at Acme.Api.Get(Int32 id) in C:\\Program Files\\Acme\\Api.cs:line 42',
+        }),
+      ),
+    ).toEqual(['stack-trace']);
+    expect(checkIds(entry({ responseBody: 'oops at Acme.Api.Get(Int32 id) in /src/Api.cs:line 42' }))).toEqual(['stack-trace']);
+    expect(
+      checkIds(entry({ responseBody: 'TypeError: x is undefined\n    at handler (/srv/app/index.js:12:5)' })),
+    ).toEqual(['stack-trace']);
+    expect(
+      checkIds(entry({ responseBody: 'TypeError: x is undefined\r\n\tat async node:internal/process/task_queues:95:5' })),
+    ).toEqual(['stack-trace']);
+  });
+
+  it('reads a crafted body in a time that follows its size', () => {
+    // Bodies a server can send to make a backtracking pattern slow: before, the first took minutes
+    // at this size, and the next ones tens of seconds. Each must now take a few milliseconds.
+    const bodies = [
+      'at a() in '.repeat(30_000),
+      '\n'.repeat(300_000),
+      `<p>${'\n '.repeat(150_000)}</p>`,
+      'eyJa-'.repeat(60_000),
+      'at a('.repeat(60_000),
+      'Fatal error: '.repeat(20_000),
+    ];
+    const started = performance.now();
+    for (const body of bodies) {
+      expect(checkIds(entry({ method: 'POST', requestBody: body, responseHeaders: { 'content-type': 'text/html' }, responseBody: body }))).not.toContain(
+        'stack-trace',
+      );
+    }
+    expect(checkIds(entry({ responseHeaders: { server: `nginx/${'1'.repeat(100_000)}.0` } }))).toEqual(['version-disclosure']);
+    expect(checkIds(entry({ responseHeaders: { server: '1'.repeat(100_000) } }))).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(2000);
   });
 
   it('flags version headers', () => {
@@ -402,5 +449,110 @@ describe('findings: grouping, filters and report', () => {
   it('redacts short and long secrets', () => {
     expect(redact('short')).toBe('sh…');
     expect(redact('abcdefghijklmnopqrstuvwxyz')).toBe('abcdef…wxyz');
+  });
+});
+
+describe('findings: seen on deliberately vulnerable applications', () => {
+  const evidenceOf = (candidate: ProxyEntry, checkId: string) =>
+    analyzeEntry(candidate).find((finding) => finding.checkId === checkId)?.evidence;
+
+  it('reads a SQLite error out of a GraphQL JSON reply', () => {
+    const reply = entry({
+      path: '/graphql',
+      method: 'POST',
+      responseBody:
+        '{"errors":[{"message":"(sqlite3.OperationalError) near \\"x\'\'\\": syntax error\\n[SQL: SELECT pastes.id FROM pastes]"}]}',
+    });
+    expect(evidenceOf(reply, 'sql-error')).toContain('sqlite3.OperationalError');
+  });
+
+  it('reads a PHP database exception as a database error', () => {
+    const page = html({
+      responseBody:
+        "<b>Fatal error</b>: Uncaught mysqli_sql_exception: Table 'dvwa.users' doesn't exist in /var/www/html/low.php:11",
+    });
+    expect(evidenceOf(page, 'sql-error')).toContain("Table 'dvwa.users' doesn't exist");
+  });
+
+  it('reports /etc/passwd contents in a page', () => {
+    const page = html({
+      path: '/vulnerabilities/fi/',
+      query: '?page=/etc/passwd',
+      responseBody: 'root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n<html></html>',
+    });
+    expect(evidenceOf(page, 'file-contents-disclosed')).toBe('root:x:0:0:root:/root:/bin/bash');
+    expect(checkIds(html({ responseBody: '<p>log in as root: the password is on the box</p>' }))).not.toContain(
+      'file-contents-disclosed',
+    );
+  });
+
+  it('reports the Werkzeug debugger when its console is on, and plain debug pages otherwise', () => {
+    const debuggerPage = (evalex: boolean) =>
+      html({
+        status: 500,
+        path: '/search',
+        responseBody: `<title>sqlite3.OperationalError // Werkzeug Debugger</title>
+<script src="?__debugger__=yes&amp;cmd=resource&amp;f=debugger.js"></script>
+<script>var CONSOLE_MODE = false,\n EVALEX = ${evalex},\n EVALEX_TRUSTED = false,\n SECRET = "abc";</script>`,
+      });
+    expect(checkIds(debuggerPage(true))).toContain('interactive-debugger');
+    expect(checkIds(debuggerPage(true))).not.toContain('debug-mode');
+    expect(checkIds(debuggerPage(false))).toContain('debug-mode');
+    expect(checkIds(debuggerPage(false))).not.toContain('interactive-debugger');
+    const django = html({
+      status: 404,
+      responseBody: "<p>You're seeing this error because you have <code>DEBUG = True</code> in your settings.</p>",
+    });
+    expect(evidenceOf(django, 'debug-mode')).toContain('Django');
+    expect(checkIds(html())).not.toContain('debug-mode');
+  });
+
+  it('reports an answered introspection query, not any mention of __schema', () => {
+    const answered = entry({ path: '/graphql', method: 'POST', responseBody: '{"data":{"__schema":{"types":[]}}}' });
+    expect(checkIds(answered)).toContain('graphql-introspection');
+    const refused = entry({
+      path: '/graphql',
+      method: 'POST',
+      responseBody: '{"errors":[{"message":"Introspection of __schema is disabled"}]}',
+    });
+    expect(checkIds(refused)).not.toContain('graphql-introspection');
+  });
+
+  it('reports a session identifier that is a counter, not a flag or a long value', () => {
+    const cookies = (...values: string[]) => entry({ responseHeaders: { 'set-cookie': values } });
+    const weak = analyzeEntry(cookies('dvwaSession=1')).find((finding) => finding.checkId === 'weak-session-id');
+    expect(weak?.subject).toBe('dvwaSession');
+    expect(weak?.evidence).toBe('Set-Cookie: dvwaSession=1 (1 characters)');
+    expect(checkIds(cookies('PHPSESSID=1234'))).toContain('weak-session-id');
+    expect(checkIds(cookies('PHPSESSID=4653b895e21425ec13862decc9a1edd6; path=/'))).not.toContain('weak-session-id');
+    expect(checkIds(cookies('session_active=1', 'remember=true', 'login=1'))).not.toContain('weak-session-id');
+  });
+
+  it('does not end the evidence of a cookie without attributes with a stray separator', () => {
+    const evidence = evidenceOf(entry({ responseHeaders: { 'set-cookie': ['dvwaSession=1'] } }), 'cookie-missing-secure');
+    expect(evidence).toBe('Set-Cookie: dvwaSession=1…');
+  });
+
+  it('files issues per port: two applications on one machine are two sites', () => {
+    const cookie = { 'set-cookie': ['sessionid=abcdef1234567890; Path=/'] };
+    const issues = collectIssues([
+      entry({ host: 'lab.example.com:4280', responseHeaders: cookie }),
+      entry({ host: 'lab.example.com:81', responseHeaders: cookie }),
+      entry({ host: 'lab.example.com:443', responseHeaders: cookie }),
+      entry({ host: 'lab.example.com', responseHeaders: cookie }),
+      entry({ host: 'lab.example.com:80', protocol: 'http:', responseHeaders: cookie }),
+    ]).filter((issue) => issue.check.id === 'cookie-missing-httponly');
+    expect(issues.map((issue) => `${issue.host} ${issue.occurrences.length}`).sort()).toEqual([
+      'lab.example.com 3',
+      'lab.example.com:4280 1',
+      'lab.example.com:81 1',
+    ]);
+  });
+
+  it('reads a crafted body for the new checks in a time that follows its size', () => {
+    const shapes = ['root:x:0:0:', 'root::0:0:a:', 'sqlite3.', 'sqlite3.a.', 'mysqli_sql_exception ', '{"data":{ ', 'EVALEX = true,', '<title>'];
+    const started = Date.now();
+    for (const shape of shapes) analyzeEntry(html({ responseBody: shape.repeat(Math.ceil(600_000 / shape.length)) }));
+    expect(Date.now() - started).toBeLessThan(2000);
   });
 });

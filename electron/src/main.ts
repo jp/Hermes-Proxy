@@ -3,7 +3,7 @@ import { createMainWindow } from './main/windows';
 import { registerIpcHandlers } from './main/ipc';
 import { getDefaultRulesPath, loadRulesFromFile } from './main/rules';
 import { loadProxySettings } from './main/settings';
-import { setRules, setProxySettings } from './main/state';
+import { setListenOverride, setRules, setProxySettings } from './main/state';
 import { startMitmProxy, stopMitmProxy } from './main/proxy';
 import { closeLaunchedBrowsers } from './main/browser-launcher';
 import { startControlServer, stopControlServer } from './main/control';
@@ -11,6 +11,10 @@ import { installAppMenu } from './main/app-menu';
 
 // Started by `hermes start`: proxy and control API only, no window and no Dock icon.
 const headless = process.argv.includes('--headless') || process.env.HERMES_HEADLESS === '1';
+
+// "hermes start" decides for its run whether other machines may use the proxy.
+if (process.argv.includes('--lan')) setListenOverride('lan');
+else if (process.argv.includes('--local-only') || process.env.HERMES_LOCAL_ONLY === '1') setListenOverride('local');
 
 registerIpcHandlers();
 

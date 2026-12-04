@@ -22,8 +22,19 @@ vi.mock('electron', () => ({
 }));
 
 import { entryEvents } from '../../electron/src/main/broadcast';
-import { startMitmProxy, stopMitmProxy } from '../../electron/src/main/proxy';
-import { clearEntries, getEntries, getProxyPort, removeEntries, setProxySettings, setRules } from '../../electron/src/main/state';
+import { getBoundAddress, getLocalNetworkIp, isPortInUse } from '../../electron/src/main/network';
+import { restartMitmProxy, startMitmProxy, stopMitmProxy } from '../../electron/src/main/proxy';
+import {
+  clearEntries,
+  getEntries,
+  getProxyHost,
+  getProxyInstance,
+  getProxyPort,
+  removeEntries,
+  setListenOverride,
+  setProxySettings,
+  setRules,
+} from '../../electron/src/main/state';
 import type { ProxyEntry, Rule } from '../../electron/src/main/types';
 import { isCertificateRefusal } from '../utils/capture';
 
@@ -200,5 +211,86 @@ describe('capture', () => {
     expect(isCertificateRefusal(refused.failure)).toBe(true);
     expect(refused.error).toContain('pinned.example.test');
     expect(getEntries().filter((entry) => entry.kind !== 'tls')).toHaveLength(0);
+  });
+});
+
+// Last: these restart the proxy, which may come back on another port.
+describe('who can connect', () => {
+  const canConnect = (host: string, port: number) =>
+    new Promise<boolean>((resolve) => {
+      const socket = net.connect({ host, port });
+      const done = (connected: boolean) => {
+        socket.destroy();
+        resolve(connected);
+      };
+      socket.setTimeout(1000, () => done(false));
+      socket.once('connect', () => done(true));
+      socket.once('error', () => done(false));
+    });
+
+  it('only listens on this computer unless told otherwise', async () => {
+    // Not what was asked for: what the socket is really bound to.
+    expect(getBoundAddress(getProxyInstance())).toBe('127.0.0.1');
+    expect(getProxyHost()).toBe('127.0.0.1');
+    expect(await canConnect('127.0.0.1', getProxyPort())).toBe(true);
+    // The address other machines would use, when this computer has one.
+    const lanIp = getLocalNetworkIp();
+    if (lanIp) expect(await canConnect(lanIp, getProxyPort())).toBe(false);
+  });
+
+  it('never starts on a port something else is serving', async () => {
+    const port = getProxyPort();
+    await stopMitmProxy();
+    expect(await isPortInUse(port)).toBe(false);
+    // Another program on every interface, as a first Hermes Proxy open to the network would be:
+    // a 127.0.0.1 bind on the same port can succeed (macOS), and would take its local traffic.
+    const other = net.createServer((socket) => {
+      // Whoever only checks that the port answers hangs up at once.
+      socket.on('error', () => {});
+      socket.end('other');
+    });
+    await new Promise<void>((resolve) => other.listen(port, resolve));
+    try {
+      expect(await isPortInUse(port)).toBe(true);
+      await startMitmProxy();
+      expect(getProxyPort()).toBeGreaterThan(port);
+      expect(getBoundAddress(getProxyInstance())).toBe('127.0.0.1');
+      const answer = await new Promise<string>((resolve, reject) => {
+        const socket = net.connect(port, '127.0.0.1');
+        let data = '';
+        socket.on('data', (chunk) => (data += chunk));
+        socket.on('close', () => resolve(data));
+        socket.on('error', reject);
+      });
+      expect(answer).toBe('other');
+      expect(await viaProxy(local('/fast'))).toEqual({ status: 200 });
+    } finally {
+      await new Promise((resolve) => other.close(resolve));
+    }
+  });
+
+  it('listens on every interface when the setting or the way it was started says so', async () => {
+    try {
+      setProxySettings({ listenOnAllInterfaces: true, maxCaptureBodySizeMb: 5 });
+      await restartMitmProxy();
+      expect(['::', '0.0.0.0']).toContain(getBoundAddress(getProxyInstance()));
+      expect(await viaProxy(local('/fast'))).toEqual({ status: 200 });
+
+      // "hermes start" wins over the saved setting…
+      setListenOverride('local');
+      await restartMitmProxy();
+      expect(getBoundAddress(getProxyInstance())).toBe('127.0.0.1');
+
+      // …and so does "hermes start --lan".
+      setProxySettings({ listenOnAllInterfaces: false, maxCaptureBodySizeMb: 5 });
+      setListenOverride('lan');
+      await restartMitmProxy();
+      expect(['::', '0.0.0.0']).toContain(getBoundAddress(getProxyInstance()));
+    } finally {
+      setListenOverride(null);
+      setProxySettings({ listenOnAllInterfaces: false, maxCaptureBodySizeMb: 5 });
+      await restartMitmProxy();
+    }
+    expect(getBoundAddress(getProxyInstance())).toBe('127.0.0.1');
   });
 });

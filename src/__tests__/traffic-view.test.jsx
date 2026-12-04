@@ -320,6 +320,33 @@ describe('browser launcher', () => {
     await waitFor(() => expect(rowPaths()).toEqual(['aborted', 'refused']));
   });
 
+  it('only accepts this computer until asked to listen on the network', async () => {
+    const setProxySettings = vi.fn((settings) => Promise.resolve({ settings: { maxCaptureBodySizeMb: 5, ...settings }, proxyPort: 8000 }));
+    // Nothing saved: what the app does when it is first opened.
+    await renderApp({ setProxySettings });
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Setup' }));
+    const checkbox = screen.getByRole('checkbox', { name: /Listen on all interfaces/ });
+    expect(checkbox).not.toBeChecked();
+    expect(screen.getByText('http://127.0.0.1:8000')).toBeInTheDocument();
+
+    await user.click(checkbox);
+    expect(setProxySettings).toHaveBeenCalledWith({ listenOnAllInterfaces: true });
+    await waitFor(() => expect(checkbox).toBeChecked());
+    expect(screen.getByText('http://0.0.0.0:8000')).toBeInTheDocument();
+  });
+
+  it('shows what "hermes start" decided for this run instead of the saved setting', async () => {
+    await renderApp({ getProxySettings: () => Promise.resolve({ listenOnAllInterfaces: true, maxCaptureBodySizeMb: 5, listenOverride: 'local' }) });
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Setup' }));
+    const checkbox = screen.getByRole('checkbox', { name: /Listen on all interfaces/ });
+    await waitFor(() => expect(checkbox).toBeDisabled());
+    expect(checkbox).not.toBeChecked();
+    expect(screen.getByText(/the proxy only accepts this computer/)).toBeInTheDocument();
+    expect(screen.getByText('http://127.0.0.1:8000')).toBeInTheDocument();
+  });
+
   it('explains when no browser is found', async () => {
     await renderApp({ getBrowsers: () => Promise.resolve([]) });
     const user = userEvent.setup();

@@ -142,6 +142,8 @@ export interface PerformanceData {
 export interface ProxySettings {
   listenOnAllInterfaces: boolean;
   maxCaptureBodySizeMb: number;
+  /** Set for this run by how the app was started ("hermes start"): it wins over the saved setting. */
+  listenOverride?: 'local' | 'lan' | null;
 }
 
 export interface CertificateAttribute {

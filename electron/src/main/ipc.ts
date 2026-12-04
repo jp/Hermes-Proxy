@@ -16,6 +16,7 @@ import { createRequestEditorWindow } from './windows';
 import { isHttpExchange } from '../../../src/utils/capture';
 import {
   getProxySettings,
+  getListenOverride,
   getProxyHost,
   getEntries,
   getEntryById,
@@ -39,7 +40,7 @@ export const registerIpcHandlers = () => {
     host: getProxyHost(),
     port: getProxyPort(),
   }));
-  ipcMain.handle('proxy:get-settings', () => getProxySettings());
+  ipcMain.handle('proxy:get-settings', () => ({ ...getProxySettings(), listenOverride: getListenOverride() }));
   ipcMain.handle('proxy:set-settings', async (_event, nextSettings) => {
     const current = getProxySettings();
     const merged = normalizeProxySettings({
@@ -66,7 +67,7 @@ export const registerIpcHandlers = () => {
     }
 
     return {
-      settings: getProxySettings(),
+      settings: { ...getProxySettings(), listenOverride: getListenOverride() },
       proxyPort: getProxyPort(),
     };
   });
