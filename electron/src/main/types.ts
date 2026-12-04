@@ -139,6 +139,12 @@ export interface ProxySettings {
   maxCaptureBodySizeMb: number;
 }
 
+/**
+ * Set for one run by how the app was started ("hermes start" listens on this computer only unless
+ * told otherwise). It wins over the saved setting and is never saved.
+ */
+export type ListenOverride = 'local' | 'lan' | null;
+
 export interface CertificateAttribute {
   name: string;
   shortName: string;

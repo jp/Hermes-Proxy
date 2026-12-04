@@ -16,9 +16,10 @@ export const CA_SUBJECT = [
 ];
 
 export const CA_EXTENSIONS = [
-  { name: 'basicConstraints', cA: true },
+  { name: 'basicConstraints', cA: true, critical: true },
   {
     name: 'keyUsage',
+    critical: true,
     keyCertSign: true,
     digitalSignature: true,
     nonRepudiation: true,

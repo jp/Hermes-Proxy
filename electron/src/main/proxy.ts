@@ -9,7 +9,7 @@ import { HERMES_HOSTNAME } from './browsers';
 import { buildLandingResponse, isHermesHost } from './landing';
 import { PROXY_PORT_START } from './constants';
 import { applyHeaderOverrides } from './headers';
-import { getLocalNetworkIp } from './network';
+import { LOOPBACK, bindProxyTo, getBoundAddress, getLocalNetworkIp, isPortInUse } from './network';
 import { buildRuleShortCircuitResponse, matchRule } from './rules';
 import type { EntryState, FailureReason, ProxyEntry, WebSocketFrame } from './types';
 import {
@@ -21,6 +21,7 @@ import {
   setCaCertPath,
   hasEntry,
   setProxyHost,
+  listensOnAllInterfaces,
   setProxyInstance,
   setProxyPort,
 } from './state';
@@ -279,7 +280,9 @@ export const startMitmProxy = async () => {
     },
     maxBodySize: maxCaptureBodySizeBytes,
   });
-  const listenHost = proxySettings.listenOnAllInterfaces ? '0.0.0.0' : '127.0.0.1';
+  const acceptsOtherDevices = listensOnAllInterfaces();
+  // Left alone, mockttp listens on every interface.
+  if (!acceptsOtherDevices) bindProxyTo(proxy, LOOPBACK);
 
   const pendingRequests = new Map<string, PendingExchange>();
   // What a rule did to a request, by request id. Kept apart from the pending exchanges because the
@@ -707,7 +710,7 @@ export const startMitmProxy = async () => {
     new Promise<void>((resolve, reject) => {
       const done = async () => {
         try {
-          await proxy.start(port, listenHost);
+          await proxy.start(port);
           resolve();
         } catch (err: any) {
           reject(err);
@@ -718,6 +721,12 @@ export const startMitmProxy = async () => {
 
   let port = PROXY_PORT_START;
   while (true) {
+    // A second Hermes Proxy (or anything else) may already serve this port on another address, in
+    // which case starting here would not fail: it would take that program's traffic.
+    if (await isPortInUse(port)) {
+      port += 1;
+      continue;
+    }
     try {
       await listenOnPort(port);
       break;
@@ -730,12 +739,19 @@ export const startMitmProxy = async () => {
     }
   }
 
+  // What was asked for is not taken on trust: the proxy must not be open to the network by accident.
+  const boundAddress = getBoundAddress(proxy);
+  if (!acceptsOtherDevices && boundAddress !== LOOPBACK) {
+    await Promise.resolve(proxy.stop()).catch(() => {});
+    throw new Error(`The proxy could not be limited to this computer (it listened on ${boundAddress ?? 'an unknown address'}), so it was stopped.`);
+  }
+
   setProxyPort(port);
-  const displayHost = listenHost === '0.0.0.0' ? getLocalNetworkIp() || 'localhost' : 'localhost';
+  const displayHost = acceptsOtherDevices ? getLocalNetworkIp() || LOOPBACK : LOOPBACK;
   setProxyHost(displayHost);
   setProxyInstance(proxy);
   setCaCertPath(certPath);
-  console.log(`Hermes Proxy MITM listening on http://${listenHost}:${port}`);
+  console.log(`Hermes Proxy MITM listening on ${boundAddress}, port ${port}${acceptsOtherDevices ? ' (every interface)' : ' (this computer only)'}`);
   console.log(`Hermes Proxy endpoint for clients: http://${displayHost}:${port}`);
   console.log(`Root CA generated at: ${certPath}`);
   broadcastCaReady();
@@ -745,11 +761,13 @@ export const startMitmProxy = async () => {
 
 export const stopMitmProxy = async () => {
   const proxyInstance = getProxyInstance();
-  const stopProxy = proxyInstance?.stop;
-  if (!stopProxy) {
+  const stop = proxyInstance?.stop;
+  if (typeof stop !== 'function') {
     setProxyInstance(null);
     return;
   }
+  // Called on the instance: on its own, stop() throws and the old proxy keeps its port.
+  const stopProxy = () => stop.call(proxyInstance);
 
   await new Promise<void>((resolve) => {
     let settled = false;

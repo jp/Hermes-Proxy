@@ -37,23 +37,25 @@ import { buildCurlCommand } from './commands';
 import { getControlDir, getControlSocketPath } from './control-path';
 import { buildHarEntry } from './entries';
 import { buildHarLog, importHarFromFile } from './har';
+import { getHeaderValue } from './http';
 import { repeatEntryRequest } from './replay';
 import { normalizeRule, persistRules } from './rules';
+import { countPlaceholders, createRedactor, hasPlaceholder, learnSecrets, secretVault, type Redactor } from './secrets';
 import {
   clearEntries,
   getCaCertPath,
   getEntries,
   getProxyHost,
   getProxyPort,
-  getProxySettings,
   getRules,
   isCapturePaused,
+  listensOnAllInterfaces,
   setCapturePaused,
   setRules,
 } from './state';
 import type { ProxyEntry, Rule } from './types';
 import { isHttpExchange, isPending, isTlsFailure } from '../../../src/utils/capture';
-import { issuesToMarkdown } from '../../../src/utils/findings';
+import { issuesToMarkdown, type Issue } from '../../../src/utils/findings';
 
 const MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024;
 const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
@@ -80,6 +82,13 @@ const intParam = (query: Query, name: string, fallback: number) => {
   return Math.floor(value);
 };
 
+/** A duration or count from the query, never above `max` (written as a comparison: code scanning reads it as a bound). */
+const boundedIntParam = (query: Query, name: string, fallback: number, max: number) => {
+  const value = intParam(query, name, fallback);
+  if (value > max) return max;
+  return value;
+};
+
 const readJsonBody = (req: http.IncomingMessage) =>
   new Promise<any>((resolve, reject) => {
     const chunks: Buffer[] = [];
@@ -104,8 +113,106 @@ const readJsonBody = (req: http.IncomingMessage) =>
     req.on('error', reject);
   });
 
-const getStatus = () => {
-  const settings = getProxySettings();
+/**
+ * How one call shows traffic. Secrets are hidden unless the caller asks to see them (`reveal=1`):
+ * what the control API returns usually ends up in a script's output or an AI agent's context.
+ * Null means "as captured".
+ */
+const redactorFor = (query: Query): Redactor | null => {
+  if (query.get('reveal') === '1') return null;
+  // First, so that a value is hidden even where nothing but another request says it is a secret.
+  learnSecrets(getEntries(), secretVault);
+  return createRedactor(secretVault);
+};
+
+type Summary = ReturnType<typeof summarizeEntry>;
+
+const showSummary = (summary: Summary, redactor: Redactor | null): Summary =>
+  redactor
+    ? { ...summary, url: redactor.url(summary.url), ...(summary.error ? { error: redactor.text(summary.error) } : {}) }
+    : summary;
+
+const showCapture = (capture: ReturnType<typeof summarizeCapture>, redactor: Redactor | null) =>
+  redactor
+    ? {
+        ...capture,
+        failures: capture.failures.map((failure) => ({ ...failure, url: redactor.url(failure.url), error: redactor.text(failure.error) })),
+      }
+    : capture;
+
+/** Says how many different secrets the answer hides, when it hides any. */
+const withHiddenCount = <T extends object>(payload: T, hidden: number) => (hidden ? { ...payload, secretsHidden: hidden } : payload);
+
+const showDetail = (entry: ProxyEntry, query: Query) => {
+  const maxBytes = intParam(query, 'maxBytes', DEFAULT_MAX_BODY_BYTES);
+  const redactor = redactorFor(query);
+  if (!redactor) return buildEntryDetail(entry, maxBytes);
+  const shown = redactor.entry(entry);
+  return withHiddenCount(buildEntryDetail(entry, maxBytes, { shown, evidence: redactor.evidence }), redactor.values.size);
+};
+
+const MAX_OCCURRENCES = 10;
+// Findings of these categories quote a value found in the response body.
+const QUOTES_BODY = new Set(['secrets', 'tokens']);
+
+/**
+ * Issues with the URLs and evidence of their occurrences made safe to show. Evidence quotes the first
+ * and last characters of a secret: knowing the secrets of the entry it is about is what lets them be
+ * replaced, so each entry is read once, and its body only when a finding quotes it.
+ */
+const showIssues = (issues: Issue[], entries: ProxyEntry[], redactor: Redactor): Issue[] => {
+  const byId = new Map(entries.map((entry) => [entry.id, entry]));
+  const readers = new Map<string, Redactor>();
+  const bodiesRead = new Set<string>();
+  const readerOf = (entry: ProxyEntry, withBody: boolean) => {
+    let reader = readers.get(entry.id);
+    if (!reader) {
+      reader = createRedactor(secretVault);
+      reader.headers(entry.requestHeaders);
+      reader.headers(entry.responseHeaders);
+      if (entry.query) reader.query(entry.query);
+      readers.set(entry.id, reader);
+    }
+    if (withBody && !bodiesRead.has(entry.id)) {
+      bodiesRead.add(entry.id);
+      reader.body(getBodyText(entry, 'response'), getHeaderValue(entry.responseHeaders, 'content-type'));
+    }
+    return reader;
+  };
+  return issues.map((issue) => ({
+    ...issue,
+    occurrences: issue.occurrences.map((occurrence, index) => {
+      const entry = byId.get(occurrence.entryId);
+      // Only the first ones are ever listed: the others keep their place for the count.
+      if (!entry || index >= MAX_OCCURRENCES) return { ...occurrence, url: redactor.url(occurrence.url), evidence: '' };
+      const reader = readerOf(entry, QUOTES_BODY.has(issue.check.category));
+      return { ...occurrence, url: reader.url(occurrence.url), evidence: reader.evidence(occurrence.evidence) };
+    }),
+  }));
+};
+
+/** Puts the values back where a caller used placeholders, or refuses when one stands for nothing. */
+const resolveSecrets = (text: string, encode?: (value: string) => string) => {
+  const { text: resolved, unknown } = secretVault.resolve(text, encode);
+  if (unknown.length) {
+    throw new AgentError(
+      400,
+      `${unknown.join(', ')} ${unknown.length === 1 ? 'does' : 'do'} not stand for a secret of the current capture. ` +
+        'Placeholders come from "hermes request" and stop working once the traffic they came from is cleared.',
+    );
+  }
+  return resolved;
+};
+
+/** How a secret has to be written inside a body of that type. */
+const bodyEncoder = (contentType: string) => {
+  const type = contentType.toLowerCase();
+  if (type.includes('json')) return (value: string) => JSON.stringify(value).slice(1, -1);
+  if (type.includes('x-www-form-urlencoded')) return encodeURIComponent;
+  return undefined;
+};
+
+const getStatus = (query: Query) => {
   const caCertPath = getCaCertPath();
   return {
     version: app.getVersion(),
@@ -115,12 +222,12 @@ const getStatus = () => {
     proxyUrl: `http://127.0.0.1:${getProxyPort()}`,
     proxyPort: getProxyPort(),
     /** Address other devices can use, when the proxy listens on all interfaces. */
-    lanHost: settings.listenOnAllInterfaces ? getProxyHost() : null,
+    lanHost: listensOnAllInterfaces() ? getProxyHost() : null,
     caCertPath,
     capturePaused: isCapturePaused(),
     requests: getEntries().length,
     rules: getRules().length,
-    capture: summarizeCapture(getEntries()),
+    capture: showCapture(summarizeCapture(getEntries()), redactorFor(query)),
   };
 };
 
@@ -160,7 +267,7 @@ const waitForEntries = (query: Query, res: http.ServerResponse) =>
     tlsFailures: ReturnType<typeof summarizeEntry>[];
   }>((resolve) => {
     const count = Math.max(1, intParam(query, 'count', 1));
-    const timeoutMs = Math.min(MAX_WAIT_TIMEOUT_MS, intParam(query, 'timeoutMs', DEFAULT_WAIT_TIMEOUT_MS));
+    const timeoutMs = boundedIntParam(query, 'timeoutMs', DEFAULT_WAIT_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS);
     const since = parseSince(query.get('since')) ?? Date.now();
     const filter = query.get('filter');
     const matches = buildEntryMatcher({ filter, since, noStatic: query.get('noStatic') === '1' });
@@ -187,12 +294,19 @@ const waitForEntries = (query: Query, res: http.ServerResponse) =>
       if (timer) clearTimeout(timer);
       entryEvents.off('entry', onEntry);
       res.off('close', onClose);
-      resolve({
-        timedOut,
-        entries: Array.from(found.values()).map(summarizeEntry),
-        ...(blockedBy && found.size < count ? { blockedBy: summarizeEntry(blockedBy) } : {}),
-        tlsFailures: Array.from(tlsFailures.values()).map(summarizeEntry),
-      });
+      const redactor = redactorFor(query);
+      const show = (entry: ProxyEntry) => showSummary(summarizeEntry(entry), redactor);
+      resolve(
+        withHiddenCount(
+          {
+            timedOut,
+            entries: Array.from(found.values()).map(show),
+            ...(blockedBy && found.size < count ? { blockedBy: show(blockedBy) } : {}),
+            tlsFailures: Array.from(tlsFailures.values()).map(show),
+          },
+          redactor?.values.size ?? 0,
+        ),
+      );
     };
     // An exchange recorded while we wait counts even if it started before the wait did.
     const onEntry = (entry: ProxyEntry) => {
@@ -226,7 +340,7 @@ const waitForEntries = (query: Query, res: http.ServerResponse) =>
 const summarizeWhenSettled = (query: Query, res: http.ServerResponse) =>
   new Promise<ReturnType<typeof summarizeCapture>>((resolve) => {
     const since = parseSince(query.get('since'));
-    const settleMs = Math.min(MAX_SETTLE_MS, intParam(query, 'settleMs', 0));
+    const settleMs = boundedIntParam(query, 'settleMs', 0, MAX_SETTLE_MS);
     const hasPending = () =>
       getEntries().some((entry) => isPending(entry) && (since === null || entryTimeOf(entry) >= since));
     let timer: NodeJS.Timeout | null = null;
@@ -234,7 +348,7 @@ const summarizeWhenSettled = (query: Query, res: http.ServerResponse) =>
       if (timer) clearTimeout(timer);
       entryEvents.off('entry', onEntry);
       res.off('close', finish);
-      resolve(summarizeCapture(getEntries(), since));
+      resolve(showCapture(summarizeCapture(getEntries(), since), redactorFor(query)));
     };
     const onEntry = () => {
       if (!hasPending()) finish();
@@ -255,7 +369,7 @@ const route = async (req: http.IncomingMessage, res: http.ServerResponse): Promi
     segments.length === pattern.length &&
     pattern.every((part, index) => part.startsWith(':') || part === segments[index]);
 
-  if (is('GET', 'status')) return getStatus();
+  if (is('GET', 'status')) return getStatus(query);
 
   if (is('GET', 'env')) {
     const caCertPath = getCaCertPath();
@@ -268,7 +382,11 @@ const route = async (req: http.IncomingMessage, res: http.ServerResponse): Promi
     const limit = intParam(query, 'limit', 50);
     // Stored newest first; return the most recent `limit`, oldest first.
     const page = (limit > 0 ? matched.slice(0, limit) : matched).reverse();
-    return { total: getEntries().length, matched: matched.length, entries: page.map(summarizeEntry) };
+    const redactor = redactorFor(query);
+    return withHiddenCount(
+      { total: getEntries().length, matched: matched.length, entries: page.map((entry) => showSummary(summarizeEntry(entry), redactor)) },
+      redactor?.values.size ?? 0,
+    );
   }
 
   if (is('DELETE', 'entries')) {
@@ -290,8 +408,7 @@ const route = async (req: http.IncomingMessage, res: http.ServerResponse): Promi
   if (is('GET', 'summary')) return summarizeWhenSettled(query, res);
 
   if (is('GET', 'entries', ':id')) {
-    const entry = resolveEntry(getEntries(), segments[1]);
-    return buildEntryDetail(entry, intParam(query, 'maxBytes', DEFAULT_MAX_BODY_BYTES));
+    return showDetail(resolveEntry(getEntries(), segments[1]), query);
   }
 
   if (is('GET', 'entries', ':id', 'body')) {
@@ -301,7 +418,10 @@ const route = async (req: http.IncomingMessage, res: http.ServerResponse): Promi
     if (text === null) {
       throw new AgentError(415, `The ${side} body is binary and is not kept in full. Use "hermes export" for a HAR.`);
     }
-    return { text };
+    const redactor = redactorFor(query);
+    if (!redactor) return { text };
+    const headers = side === 'request' ? entry.requestHeaders : entry.responseHeaders;
+    return withHiddenCount({ text: redactor.body(text, getHeaderValue(headers, 'content-type')) }, redactor.values.size);
   }
 
   if (is('GET', 'entries', ':id', 'curl')) {
@@ -309,7 +429,9 @@ const route = async (req: http.IncomingMessage, res: http.ServerResponse): Promi
     if (!isHttpExchange(entry)) {
       throw new AgentError(400, `${isTlsFailure(entry) ? 'A failed TLS handshake has no request, it' : 'WebSocket connections'} cannot be exported as curl.`);
     }
-    return { text: buildCurlCommand(entry) };
+    const redactor = redactorFor(query);
+    if (!redactor) return { text: buildCurlCommand(entry) };
+    return withHiddenCount({ text: buildCurlCommand(redactor.entry(entry)) }, redactor.values.size);
   }
 
   if (is('POST', 'entries', ':id', 'replay')) {
@@ -318,19 +440,24 @@ const route = async (req: http.IncomingMessage, res: http.ServerResponse): Promi
       throw new AgentError(400, `${isTlsFailure(entry) ? 'A failed TLS handshake has no request, it' : 'WebSocket connections'} cannot be replayed.`);
     }
     const body = await readJsonBody(req);
-    const headerOverrides = Array.isArray(body.headers) ? body.headers : [];
+    // A caller that only ever saw placeholders can still use the secrets: the values are put back here.
+    const headerOverrides: Array<{ name: string; value: string }> = (Array.isArray(body.headers) ? body.headers : []).map(
+      (header: { name?: unknown; value?: unknown }) => ({ name: String(header?.name ?? ''), value: resolveSecrets(String(header?.value ?? '')) }),
+    );
     const removed = new Set<string>((Array.isArray(body.removeHeaders) ? body.removeHeaders : []).map((name: string) => String(name).toLowerCase()));
     const changesHeaders = headerOverrides.length > 0 || removed.size > 0;
+    const contentType =
+      headerOverrides.find((header) => header.name.toLowerCase() === 'content-type')?.value ?? getHeaderValue(entry.requestHeaders, 'content-type');
+    const overrides = {
+      url: typeof body.url === 'string' ? resolveSecrets(body.url, encodeURIComponent) : undefined,
+      method: typeof body.method === 'string' ? body.method.toUpperCase() : undefined,
+      body: typeof body.body === 'string' ? resolveSecrets(body.body, bodyEncoder(contentType)) : undefined,
+      headers: changesHeaders
+        ? mergeReplayHeaders(entry.requestHeaders, headerOverrides).filter((header) => !removed.has(header.name.toLowerCase()))
+        : undefined,
+    };
     try {
-      const replayed = await repeatEntryRequest(entry, {
-        url: typeof body.url === 'string' ? body.url : undefined,
-        method: typeof body.method === 'string' ? body.method.toUpperCase() : undefined,
-        body: typeof body.body === 'string' ? body.body : undefined,
-        headers: changesHeaders
-          ? mergeReplayHeaders(entry.requestHeaders, headerOverrides).filter((header) => !removed.has(header.name.toLowerCase()))
-          : undefined,
-      });
-      return buildEntryDetail(replayed, intParam(query, 'maxBytes', DEFAULT_MAX_BODY_BYTES));
+      return showDetail(await repeatEntryRequest(entry, overrides), query);
     } catch (err) {
       throw new AgentError(502, `Replay failed: ${(err as Error)?.message || err}`);
     }
@@ -338,27 +465,37 @@ const route = async (req: http.IncomingMessage, res: http.ServerResponse): Promi
 
   if (is('GET', 'findings')) {
     const entries = selectEntries(getEntries(), queryOf(query));
-    const issues = collectEntryIssues(entries, query.get('severity'));
-    if (query.get('format') === 'markdown') return { text: issuesToMarkdown(issues) };
-    return {
-      scanned: entries.length,
-      issues: issues.map((issue) => ({
-        check: issue.check.id,
-        severity: issue.check.severity,
-        category: issue.check.category,
-        title: issue.check.title,
-        description: issue.check.description,
-        host: issue.host,
-        subject: issue.subject,
-        count: issue.occurrences.length,
-        occurrences: issue.occurrences.slice(0, 10),
-      })),
-    };
+    const captured = collectEntryIssues(entries, query.get('severity'));
+    const redactor = redactorFor(query);
+    const issues = redactor ? showIssues(captured, entries, redactor) : captured;
+    const listed = issues.flatMap((issue) => issue.occurrences.slice(0, MAX_OCCURRENCES));
+    const hidden = redactor ? countPlaceholders(listed.flatMap((occurrence) => [occurrence.url, occurrence.evidence])) : 0;
+    if (query.get('format') === 'markdown') return withHiddenCount({ text: issuesToMarkdown(issues) }, hidden);
+    return withHiddenCount(
+      {
+        scanned: entries.length,
+        issues: issues.map((issue) => ({
+          check: issue.check.id,
+          severity: issue.check.severity,
+          category: issue.check.category,
+          title: issue.check.title,
+          description: issue.check.description,
+          host: issue.host,
+          subject: issue.subject,
+          count: issue.occurrences.length,
+          occurrences: issue.occurrences.slice(0, MAX_OCCURRENCES),
+        })),
+      },
+      hidden,
+    );
   }
 
   if (is('GET', 'har')) {
     const entries = selectEntries(getEntries(), queryOf(query)).filter(isHttpExchange);
-    return buildHarLog(entries.slice().reverse().map((entry) => buildHarEntry(entry)));
+    const redactor = redactorFor(query);
+    const har = buildHarLog(entries.slice().reverse().map((entry) => buildHarEntry(redactor ? redactor.entry(entry) : entry)));
+    // A custom field, as HAR allows: a reader must be able to tell that this file is not the full capture.
+    return redactor?.values.size ? { log: { ...har.log, _secretsHidden: redactor.values.size } } : har;
   }
 
   if (is('POST', 'har', 'import')) {
@@ -388,6 +525,12 @@ const route = async (req: http.IncomingMessage, res: http.ServerResponse): Promi
 
   if (is('POST', 'rules')) {
     const body = await readJsonBody(req);
+    if (hasPlaceholder(JSON.stringify(body))) {
+      throw new AgentError(
+        400,
+        'A rule cannot use a {{secret:N}} placeholder: rules are saved to disk and outlive the captured traffic. Use the value itself ("hermes request <id> --reveal" shows it).',
+      );
+    }
     // Either a full rule (as saved by the app) or the flat description the CLI builds.
     const draft = body.rule && typeof body.rule === 'object' ? body.rule : buildRuleFromSpec(body);
     const rules = getRules();

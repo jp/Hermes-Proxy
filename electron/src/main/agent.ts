@@ -264,18 +264,34 @@ const buildBodyView = (
 export const DEFAULT_MAX_BODY_BYTES = 4000;
 const MAX_WEBSOCKET_MESSAGES = 50;
 
-/** Everything about one exchange, with bodies capped at `maxBytes` characters (0 for no cap). */
-export const buildEntryDetail = (entry: ProxyEntry, maxBytes = DEFAULT_MAX_BODY_BYTES) => {
-  const messages = entry.webSocketMessages || [];
+/**
+ * How an entry is shown: as captured, or through a copy with its secrets hidden. Facts about the
+ * exchange (sizes, findings) always come from the captured entry.
+ */
+export interface EntryView {
+  shown: ProxyEntry;
+  /** Applied to the evidence line of each finding. */
+  evidence: (text: string) => string;
+}
+
+/**
+ * Everything about one exchange, with bodies capped at `maxBytes` characters (0 for no cap).
+ * The cap is applied to what is shown, so that it never cuts a secret in two before it is hidden.
+ */
+export const buildEntryDetail = (entry: ProxyEntry, maxBytes = DEFAULT_MAX_BODY_BYTES, view?: EntryView) => {
+  const shown = view?.shown ?? entry;
+  const messages = shown.webSocketMessages || [];
   return {
     ...summarizeEntry(entry),
+    url: buildEntryUrl(shown),
+    ...(shown.error ? { error: shown.error } : {}),
     requestHttpVersion: entry.requestHttpVersion || null,
     responseHttpVersion: entry.responseHttpVersion || null,
-    requestHeaders: entry.requestHeaders || {},
-    responseHeaders: entry.responseHeaders || {},
+    requestHeaders: shown.requestHeaders || {},
+    responseHeaders: shown.responseHeaders || {},
     requestBody: buildBodyView(
-      entry.requestBody,
-      entry.requestDecodedBody,
+      shown.requestBody,
+      shown.requestDecodedBody,
       entry.requestBodyBinaryPreview,
       entry.requestBodySize,
       entry.requestDecodedSize,
@@ -283,8 +299,8 @@ export const buildEntryDetail = (entry: ProxyEntry, maxBytes = DEFAULT_MAX_BODY_
       maxBytes,
     ),
     responseBody: buildBodyView(
-      entry.responseBody,
-      entry.responseDecodedBody,
+      shown.responseBody,
+      shown.responseDecodedBody,
       entry.responseBodyBinaryPreview,
       entry.responseBodySize,
       entry.responseDecodedSize,
@@ -301,7 +317,7 @@ export const buildEntryDetail = (entry: ProxyEntry, maxBytes = DEFAULT_MAX_BODY_
       severity: CHECKS[finding.checkId].severity,
       title: CHECKS[finding.checkId].title,
       subject: finding.subject,
-      evidence: finding.evidence,
+      evidence: view ? view.evidence(finding.evidence) : finding.evidence,
     })),
     ...(entry.kind === 'websocket'
       ? {

@@ -17,7 +17,8 @@ const normalizeMaxCaptureBodySizeMb = (value: unknown) => {
 };
 
 export const getDefaultProxySettings = (): ProxySettings => ({
-  listenOnAllInterfaces: true,
+  // Off unless asked for: a proxy open to the network lets other machines reach this one's local services through it.
+  listenOnAllInterfaces: false,
   maxCaptureBodySizeMb: DEFAULT_MAX_CAPTURE_BODY_SIZE_MB,
 });
 

@@ -92,6 +92,13 @@ export const CHECKS = defineChecks({
     description:
       'SameSite is missing or set to None, so browsers (all of them for None, Safari/Firefox when missing) attach the cookie to cross-site requests. Check that state-changing endpoints have CSRF protection.',
   },
+  'weak-session-id': {
+    title: 'Session identifier is short or a plain number',
+    severity: 'medium',
+    category: 'cookies',
+    description:
+      'A session identifier this short can be guessed or counted up to. Ask for a few new sessions and compare the values; then replay a request with a neighbouring value to see whether it opens another session.',
+  },
 
   // CORS
   'cors-null-origin': {
@@ -202,6 +209,34 @@ export const CHECKS = defineChecks({
     category: 'disclosure',
     description:
       'A raw SQL error leaked into the response, a strong hint of SQL injection. Find which input caused it and test it with quotes and boolean payloads.',
+  },
+  'file-contents-disclosed': {
+    title: 'System file contents in response',
+    severity: 'high',
+    category: 'disclosure',
+    description:
+      'The response contains the contents of a system file such as /etc/passwd: a sign of local file inclusion or path traversal. Find the parameter that holds a file name and replay it with other paths (application source, configuration, keys).',
+  },
+  'interactive-debugger': {
+    title: 'Interactive debugger exposed',
+    severity: 'high',
+    category: 'disclosure',
+    description:
+      'The Werkzeug debugger is on, with its console enabled. Anyone who gets or computes its PIN runs Python on the server, and every error page shows source code. Check for /console, and whether the PIN prompt is really enforced.',
+  },
+  'debug-mode': {
+    title: 'Framework debug page',
+    severity: 'medium',
+    category: 'disclosure',
+    description:
+      'The application runs in debug mode: its error pages show source code, settings and environment values. Trigger errors on other endpoints and read what each page reveals.',
+  },
+  'graphql-introspection': {
+    title: 'GraphQL introspection enabled',
+    severity: 'low',
+    category: 'disclosure',
+    description:
+      'The API answers introspection queries, so its whole schema can be read: every type, query and mutation, including those the front end never calls. Read it for admin or debug operations and test each one for access control.',
   },
   'sensitive-file': {
     title: 'Sensitive file served',
@@ -419,6 +454,8 @@ const parseSetCookie = (header: string): ParsedCookie | null => {
 
 const SESSION_COOKIE = /sess|(^|[_.-])sid$|^sid|auth|token|jwt|login|remember|identity/i;
 const CSRF_COOKIE = /csrf|xsrf/i;
+/** A cookie whose name says it holds the session identifier itself, not a flag about the session. */
+const SESSION_ID_COOKIE = /(?:sess(?:ion)?|sid)(?:[_-]?id)?$/i;
 
 const isDeletionCookie = (cookie: ParsedCookie) => {
   if (!cookie.value || cookie.value === '""' || /^deleted$/i.test(cookie.value)) return true;
@@ -435,7 +472,9 @@ const isDeletionCookie = (cookie: ParsedCookie) => {
 // ---------------------------------------------------------------------------
 // JWT
 
-const JWT_PATTERN = /\beyJ[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]*/g;
+// Starts only where a run of token characters starts: from inside a run ("eyJa-eyJa-…"), each
+// start would read the rest of the run again, and the time would grow with the square of its length.
+const JWT_PATTERN = /(?<![\w-])eyJ[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]*/g;
 
 const decodeBase64Url = (input: string) => {
   const base64 = input.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(input.length / 4) * 4, '=');
@@ -468,7 +507,7 @@ const formatLifetime = (seconds: number) => {
 // ---------------------------------------------------------------------------
 // Secret patterns
 
-const SECRET_PATTERNS: Array<{ name: string; pattern: RegExp; checkId: CheckId }> = [
+export const SECRET_PATTERNS: Array<{ name: string; pattern: RegExp; checkId: CheckId }> = [
   { name: 'AWS access key', pattern: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/, checkId: 'secret-exposed' },
   {
     name: 'Private key',
@@ -488,7 +527,7 @@ const SECRET_PATTERNS: Array<{ name: string; pattern: RegExp; checkId: CheckId }
 ];
 
 // A literal, at least 8 chars, mixing letters and digits, assigned to a secret-sounding name.
-const HARDCODED_CREDENTIAL =
+export const HARDCODED_CREDENTIAL =
   /\b(password|passwd|secret|client_?secret|api_?key|apikey|access_?token|auth_?token|private_?key)["']?\s*[:=]\s*["']((?=[^"'\s]*\d)(?=[^"'\s]*[A-Za-z])[^"'\s]{8,})["']/i;
 
 const SENSITIVE_PARAM =
@@ -507,15 +546,37 @@ const SQL_ERRORS = [
   /\bUnclosed quotation mark after the character string[^\n<]*/i,
   /\bsyntax error at or near "[^"]*"/i,
   /\bjava\.sql\.SQL\w*Exception\b[^\n<]*/,
+  /\b(?:sqlite3|psycopg2|pymysql|MySQLdb|cx_Oracle|pyodbc)\.(?:\w+\.)?\w*Error\b[^\n<]{0,200}/,
+  /\bmysqli_sql_exception\b[^\n<]{0,200}/,
+  /\bSQLITE_ERROR\b[^\n<]{0,200}/,
 ];
 
+/** Lines of /etc/passwd, and the head of a Windows win.ini. */
+const SYSTEM_FILES = [/\broot:[x*]?:0:0:[^\n:]{0,80}:[^\n:]{0,80}:[^\n<]{0,80}/, /; for 16-bit app support\r?\n\[fonts\]/i];
+
+/** The script block every Werkzeug debugger page carries; EVALEX says whether its console is on. */
+const WERKZEUG_DEBUGGER = /\bEVALEX = true,/;
+const DEBUG_PAGES: Array<{ name: string; pattern: RegExp }> = [
+  { name: 'Werkzeug', pattern: /\/\/ Werkzeug Debugger<\/title>/ },
+  { name: 'Django', pattern: /You're seeing this error because you have <code>DEBUG = True<\/code>/ },
+  { name: 'Whoops', pattern: /<title>Whoops! There was an error\.<\/title>/ },
+  { name: 'Rails', pattern: /<title>Action Controller: Exception caught<\/title>/ },
+  { name: 'Symfony', pattern: /class="sf-toolbar/ },
+  { name: 'ASP.NET', pattern: /<b>Description: <\/b>An unhandled exception occurred during the execution of the current web request/ },
+];
+
+const GRAPHQL_INTROSPECTION = /^\s*\{\s*"data"\s*:\s*\{\s*"__schema"\s*:\s*\{/;
+
+// These read whole response bodies, sent by any server: none may read a stretch of text more than a
+// bounded number of times. Two `.*` on the same line, or `\s+` that can run across lines, take a time
+// that grows with the square (or the cube) of the body.
 const STACK_TRACES = [
   /Traceback \(most recent call last\):/,
   /\bat [\w$.]+\([\w$]+\.java:\d+\)/,
-  /\bat [\w.<>`]+\(.*\) in [^\n]*\.cs:line \d+/,
+  /\bat [\w.<>`]+\([^()\n]*\) in [^\n]{1,260}?\.cs:line \d+/,
   /\b(?:Fatal error|Warning|Parse error)<\/b>:?.{0,200} on line <b>\d+/i,
   /\b(?:Fatal error|Uncaught \w*Exception):? .{0,200} in \/[^\s]+\.php(?: on line |:)\d+/i,
-  /\n\s+at (?:[\w$.<>]+ )?\(?(?:\/|[A-Z]:\\|node:internal)[^\n)]*:\d+:\d+\)?/,
+  /\n[ \t]+at (?:[\w$.<>]+ )?\(?(?:\/|[A-Z]:\\|node:internal)[^\n)]*:\d+:\d+\)?/,
   /\bSystem\.\w+Exception:/,
 ];
 
@@ -572,7 +633,11 @@ const checkCookies = (entry: ProxyEntry, emit: Emit) => {
   for (const header of getSetCookies(entry.responseHeaders)) {
     const cookie = parseSetCookie(header);
     if (!cookie || isDeletionCookie(cookie) || !SESSION_COOKIE.test(cookie.name)) continue;
-    const evidence = truncate(`Set-Cookie: ${cookie.name}=${redact(cookie.value)}; ${header.split(';').slice(1).join(';')}`);
+    const attributes = header.split(';').slice(1).join(';').trim();
+    const evidence = truncate(`Set-Cookie: ${cookie.name}=${redact(cookie.value)}${attributes ? `; ${attributes}` : ''}`);
+    if (SESSION_ID_COOKIE.test(cookie.name) && (cookie.value.length < 8 || /^\d{1,12}$/.test(cookie.value))) {
+      emit('weak-session-id', cookie.name, `Set-Cookie: ${cookie.name}=${cookie.value} (${cookie.value.length} characters)`);
+    }
     if (isHttps(entry) && !cookie.attributes.has('secure')) emit('cookie-missing-secure', cookie.name, evidence);
     if (!cookie.attributes.has('httponly') && !CSRF_COOKIE.test(cookie.name)) {
       emit('cookie-missing-httponly', cookie.name, evidence);
@@ -702,7 +767,7 @@ const checkTokens = (entry: ProxyEntry, body: string, emit: Emit) => {
 const checkDisclosure = (entry: ProxyEntry, body: string, emit: Emit) => {
   for (const name of VERSION_HEADERS) {
     const value = getHeaderValue(entry.responseHeaders, name);
-    if (value && (/\d+\.\d+/.test(value) || name !== 'server')) {
+    if (value && (/\d\.\d/.test(value) || name !== 'server')) {
       emit('version-disclosure', `${name}: ${value}`, truncate(`${name}: ${value}`));
     }
   }
@@ -745,6 +810,22 @@ const checkDisclosure = (entry: ProxyEntry, body: string, emit: Emit) => {
       emit('stack-trace', pathTemplate(path), truncate(match[0]));
       break;
     }
+  }
+  for (const pattern of SYSTEM_FILES) {
+    const match = pattern.exec(body);
+    if (match) {
+      emit('file-contents-disclosed', pathTemplate(path), truncate(match[0]));
+      break;
+    }
+  }
+  if (WERKZEUG_DEBUGGER.test(body) && body.includes('__debugger__')) {
+    emit('interactive-debugger', '', `${status || '—'} ${path}: Werkzeug debugger, console enabled (EVALEX = true)`);
+  } else {
+    const page = DEBUG_PAGES.find(({ pattern }) => pattern.test(body));
+    if (page) emit('debug-mode', page.name, `${status || '—'} ${path}: ${page.name} debug page`);
+  }
+  if (GRAPHQL_INTROSPECTION.test(body.slice(0, 200))) {
+    emit('graphql-introspection', pathTemplate(path), `${entry.method} ${path}: the response starts with {"data":{"__schema":…`);
   }
 };
 
@@ -868,6 +949,17 @@ export const findingMatches = (finding: Finding, value: string) => {
   return check.id.includes(needle) || check.category === needle;
 };
 
+/**
+ * The host an issue is filed under, with its port when it is not the usual one for the protocol:
+ * two applications on two ports of one machine have nothing in common.
+ */
+const siteOf = (entry: ProxyEntry) => {
+  const host = (entry.host || '').toLowerCase();
+  const port = /:(\d+)$/.exec(host)?.[1];
+  if (!port || port === (isCleartext(entry) ? '80' : '443')) return hostName(host);
+  return host;
+};
+
 export const issueKey = (checkId: string, host: string, subject: string) => `${checkId}|${host}|${subject}`;
 
 /** Groups the findings of all entries into issues, most severe and most frequent first. */
@@ -875,7 +967,7 @@ export const collectIssues = (entries: ProxyEntry[]): Issue[] => {
   const issues = new Map<string, Issue>();
   for (const entry of entries) {
     for (const finding of getEntryFindings(entry)) {
-      const host = hostName(entry.host || '');
+      const host = siteOf(entry);
       const key = issueKey(finding.checkId, host, finding.subject);
       let issue = issues.get(key);
       if (!issue) {

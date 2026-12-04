@@ -33,7 +33,8 @@ export const HELP = `hermes - drive Hermes Proxy (HTTPS intercepting proxy) from
 Usage: hermes <command> [options]
 
 Proxy
-  start [--window]           Start Hermes Proxy in the background (no window unless --window)
+  start [--window] [--lan]   Start Hermes Proxy in the background (no window unless --window).
+                             It only accepts this computer, unless --lan lets other devices use it
   stop                       Quit the running Hermes Proxy
   status                     Proxy address, CA certificate path, capture state
   env                        Print "export ..." lines that route a shell through the proxy
@@ -63,6 +64,7 @@ Common options
   --since <time>             Only requests since 30s / 5m / 2h ago, or an ISO date
   --no-static                Hide images, fonts, stylesheets, scripts and media
   -n, --limit <n>            How many requests to list (0 for all)
+  --reveal                   Show secrets instead of {{secret:N}} placeholders (see below)
 
 Filter expressions (space-separated terms, all must match)
   text  "two words"          Free text over method, URL, status and headers
@@ -96,6 +98,19 @@ Requests are listed as soon as they start, so nothing goes missing silently. In 
   TLS   the client gave up on the TLS handshake for that host (it does not trust the Hermes CA, or
         pins the server certificate): its requests to that host were never seen
 After "hermes run", a report on stderr says what was captured and what was not.
+
+Secrets (passwords, tokens, API keys, session cookies) are shown as placeholders: {{secret:7}}.
+A value has the same placeholder everywhere, so a token can be followed from the login that
+returned it to the requests that send it. A number is never given to another value, and all of
+them stop working when the traffic is cleared.
+  replay <id> -H "Authorization: Bearer {{secret:7}}"   Hermes puts the value back: a request can
+        be sent again with its credentials, changed or not, without them ever being printed.
+        Placeholders work in --url, -H and --body. A replay without options resends them as captured.
+  --reveal                   Prints the real values (requests, request, wait, replay, findings, export)
+What is hidden: credentials in headers and cookies, fields named like credentials in URLs, forms,
+JSON, XML and HTML, well-known token formats, and any such value wherever else it appears.
+A secret under an unusual name, in a format Hermes does not know, can still show: treat the output
+as sensitive. The app's own window always shows everything. Rules cannot use placeholders.
 
 Request ids can be shortened to the 8 characters shown by "hermes requests".
 Exit codes: 0 ok, 1 error, 2 usage, 3 Hermes Proxy is not running, 4 wait blocked by a TLS refusal,
@@ -133,11 +148,14 @@ Examples
 export interface Io {
   out: (text: string) => void;
   err: (text: string) => void;
+  /** As is, without a line ending added: a body is piped to a file or to jq. */
+  raw: (text: string) => void;
 }
 
 const defaultIo: Io = {
   out: (text) => process.stdout.write(text.endsWith('\n') ? text : `${text}\n`),
   err: (text) => process.stderr.write(text.endsWith('\n') ? text : `${text}\n`),
+  raw: (text) => process.stdout.write(text),
 };
 
 // ---------------------------------------------------------------------------
@@ -350,6 +368,10 @@ export const formatDetail = (detail: EntryDetail) => {
   return lines.join('\n');
 };
 
+/** The stderr line that says an answer is not the whole truth. Nothing to say when nothing was hidden. */
+export const hiddenSecretsNote = (hidden: number | undefined, advice = '"hermes replay" accepts the placeholders, --reveal shows the values') =>
+  hidden ? `hermes: ${pluralize(hidden, 'secret')} hidden as {{secret:N}}: ${advice}.` : '';
+
 const describeRule = (rule: Rule) => {
   const match = [
     ...rule.match.methods.map((value) => `method=${value}`),
@@ -384,6 +406,7 @@ const FILTER_OPTIONS = {
   filter: { type: 'string', short: 'f' },
   since: { type: 'string' },
   'no-static': { type: 'boolean' },
+  reveal: { type: 'boolean' },
 } as const;
 
 type OptionSpec = Record<string, { type: 'boolean' | 'string'; short?: string; multiple?: boolean }>;
@@ -462,6 +485,15 @@ const resolveAppLaunch = () => {
   throw new CliError('Could not find Electron to start Hermes Proxy. Run "npm install" in the Hermes Proxy folder, or open the app yourself.');
 };
 
+/**
+ * How the app is started for a script or an agent, possibly with nobody watching: no window unless
+ * asked for, and other machines kept out unless asked in.
+ */
+export const launchFlags = (values: { window?: boolean; lan?: boolean }) => [
+  ...(values.window ? [] : ['--headless']),
+  values.lan ? '--lan' : '--local-only',
+];
+
 const startApp = async (api: ApiCall, io: Io, values: Record<string, any>) => {
   const running = await api('GET', '/status').catch(() => null);
   if (!running) {
@@ -472,7 +504,7 @@ const startApp = async (api: ApiCall, io: Io, values: Record<string, any>) => {
     const env = { ...process.env };
     delete env.ELECTRON_RUN_AS_NODE;
     let exited: number | null | undefined;
-    const child = spawn(command, [...args, ...(values.window ? [] : ['--headless'])], {
+    const child = spawn(command, [...args, ...launchFlags(values)], {
       detached: true,
       stdio: ['ignore', log, log],
       env,
@@ -497,8 +529,16 @@ const startApp = async (api: ApiCall, io: Io, values: Record<string, any>) => {
   }
   const status = await api('GET', '/status');
   if (values.json) return io.out(JSON.stringify({ ...status, alreadyRunning: Boolean(running) }, null, 2));
-  io.out(`${running ? 'Already running' : 'Started'}: proxy at ${status.proxyUrl}, CA certificate at ${status.caCertPath}`);
+  const reach = status.lanHost ? `other devices: ${status.lanHost}:${status.proxyPort}` : 'this computer only';
+  io.out(`${running ? 'Already running' : 'Started'}: proxy at ${status.proxyUrl} (${reach}), CA certificate at ${status.caCertPath}`);
   io.out('Route a shell through it with: eval "$(hermes env)"   or one command with: hermes run -- <command>');
+  if (running && Boolean(status.lanHost) !== Boolean(values.lan)) {
+    io.err(
+      status.lanHost
+        ? 'hermes: this instance was already running and accepts other devices on the network. For this computer only: "hermes stop", then "hermes start".'
+        : 'hermes: this instance was already running for this computer only. For other devices: "hermes stop", then "hermes start --lan".',
+    );
+  }
 };
 
 /** How long the report waits for requests the command left in flight to end (they are aborted as it exits). */
@@ -630,10 +670,15 @@ export const run = async (argv: string[], api: ApiCall = callControlApi, io: Io 
     return 0;
   }
   const json = (data: unknown) => io.out(JSON.stringify(data, null, 2));
+  // With --json the count is in the answer itself (secretsHidden).
+  const note = (hidden: number | undefined, advice?: string) => {
+    const line = hiddenSecretsNote(hidden, advice);
+    if (line) io.err(line);
+  };
 
   switch (command) {
     case 'start': {
-      const { values } = parseCommandArgs(args, { window: { type: 'boolean' }, json: { type: 'boolean' } });
+      const { values } = parseCommandArgs(args, { window: { type: 'boolean' }, lan: { type: 'boolean' }, json: { type: 'boolean' } });
       await startApp(api, io, values);
       return 0;
     }
@@ -647,7 +692,7 @@ export const run = async (argv: string[], api: ApiCall = callControlApi, io: Io 
       const status = await api('GET', '/status');
       if (values.json) return json(status), 0;
       io.out(`Hermes Proxy ${status.version} (pid ${status.pid}${status.headless ? ', no window' : ''})`);
-      io.out(`proxy:    ${status.ready ? status.proxyUrl : 'starting…'}${status.lanHost ? `  (other devices: ${status.lanHost}:${status.proxyPort})` : ''}`);
+      io.out(`proxy:    ${status.ready ? status.proxyUrl : 'starting…'}  (${status.lanHost ? `other devices: ${status.lanHost}:${status.proxyPort}` : 'this computer only'})`);
       io.out(`CA cert:  ${status.caCertPath || '(not ready)'}`);
       const capture: CaptureSummary | undefined = status.capture;
       const problems = capture
@@ -699,6 +744,7 @@ export const run = async (argv: string[], api: ApiCall = callControlApi, io: Io 
           since: values.since,
           noStatic: values['no-static'],
           limit: toNumber(values.limit, 'limit'),
+          reveal: values.reveal,
         },
       });
       if (values.json) return json(data), 0;
@@ -709,6 +755,7 @@ export const run = async (argv: string[], api: ApiCall = callControlApi, io: Io 
           ? `Showing the last ${shown} of ${data.matched} matching requests (${data.total} captured). Narrow the filter or raise --limit.`
           : `${data.matched} matching request${data.matched === 1 ? '' : 's'} (${data.total} captured).`,
       );
+      note(data.secretsHidden);
       return 0;
     }
     case 'request':
@@ -719,17 +766,30 @@ export const run = async (argv: string[], api: ApiCall = callControlApi, io: Io 
         'request-body': { type: 'boolean' },
         'response-body': { type: 'boolean' },
         curl: { type: 'boolean' },
+        reveal: { type: 'boolean' },
       });
       if (!positionals[0]) throw new CliError('Usage: hermes request <id>', EXIT_USAGE);
       const base = `/entries/${encodeURIComponent(positionals[0])}`;
       if (values['request-body'] || values['response-body']) {
-        const { text } = await api('GET', `${base}/body`, { query: { side: values['request-body'] ? 'request' : 'response' } });
-        process.stdout.write(text);
+        const body = await api('GET', `${base}/body`, {
+          query: { side: values['request-body'] ? 'request' : 'response', reveal: values.reveal },
+        });
+        // Before the body: it has no line ending of its own, and the note would be glued to its last line.
+        note(body.secretsHidden);
+        io.raw(body.text);
         return 0;
       }
-      if (values.curl) return io.out((await api('GET', `${base}/curl`)).text), 0;
-      const detail = await api('GET', base, { query: { maxBytes: toNumber(values['max-bytes'], 'max-bytes') } });
-      io.out(values.json ? JSON.stringify(detail, null, 2) : formatDetail(detail));
+      if (values.curl) {
+        const curl = await api('GET', `${base}/curl`, { query: { reveal: values.reveal } });
+        io.out(curl.text);
+        // A command that cannot be run as printed has to say so.
+        note(curl.secretsHidden, `this command will not work as printed. "hermes replay ${positionals[0]}" sends the real request, --reveal prints the values`);
+        return 0;
+      }
+      const detail = await api('GET', base, { query: { maxBytes: toNumber(values['max-bytes'], 'max-bytes'), reveal: values.reveal } });
+      if (values.json) return json(detail), 0;
+      io.out(formatDetail(detail));
+      note(detail.secretsHidden);
       return 0;
     }
     case 'wait': {
@@ -746,10 +806,14 @@ export const run = async (argv: string[], api: ApiCall = callControlApi, io: Io 
           noStatic: values['no-static'],
           count: toNumber(values.count, 'count'),
           timeoutMs: Math.round(timeoutSeconds * 1000),
+          reveal: values.reveal,
         },
       });
       if (values.json) json(data);
-      else data.entries.forEach((entry: EntrySummary) => io.out(formatSummaryLine(entry)));
+      else {
+        data.entries.forEach((entry: EntrySummary) => io.out(formatSummaryLine(entry)));
+        note(data.secretsHidden);
+      }
       if (data.blockedBy) {
         io.err(`Gave up waiting: ${data.blockedBy.error || `the client refused TLS for ${data.blockedBy.url}.`}`);
         return EXIT_BLOCKED;
@@ -776,10 +840,11 @@ export const run = async (argv: string[], api: ApiCall = callControlApi, io: Io 
         body: { type: 'string', short: 'd' },
         'body-file': { type: 'string' },
         'max-bytes': { type: 'string' },
+        reveal: { type: 'boolean' },
       });
       if (!positionals[0]) throw new CliError('Usage: hermes replay <id> [options]', EXIT_USAGE);
       const detail = await api('POST', `/entries/${encodeURIComponent(positionals[0])}/replay`, {
-        query: { maxBytes: toNumber(values['max-bytes'], 'max-bytes') },
+        query: { maxBytes: toNumber(values['max-bytes'], 'max-bytes'), reveal: values.reveal },
         body: {
           method: values.method,
           url: values.url,
@@ -788,7 +853,9 @@ export const run = async (argv: string[], api: ApiCall = callControlApi, io: Io 
           body: readTextOption(values.body, values['body-file'], 'body'),
         },
       });
-      io.out(values.json ? JSON.stringify(detail, null, 2) : formatDetail(detail));
+      if (values.json) return json(detail), 0;
+      io.out(formatDetail(detail));
+      note(detail.secretsHidden);
       return 0;
     }
     case 'findings': {
@@ -804,9 +871,10 @@ export const run = async (argv: string[], api: ApiCall = callControlApi, io: Io 
           noStatic: values['no-static'],
           severity: values.severity,
           format: values.markdown ? 'markdown' : undefined,
+          reveal: values.reveal,
         },
       });
-      if (values.markdown) return io.out(data.text), 0;
+      if (values.markdown) return io.out(data.text), note(data.secretsHidden), 0;
       if (values.json) return json(data), 0;
       for (const issue of data.issues) {
         io.out(`[${issue.severity}] ${issue.title} - ${issue.host}${issue.subject ? ` (${issue.subject})` : ''}  (${issue.check}, ${issue.count} request${issue.count === 1 ? '' : 's'})`);
@@ -816,18 +884,22 @@ export const run = async (argv: string[], api: ApiCall = callControlApi, io: Io 
         if (issue.count > 3) io.out(`    … ${issue.count - 3} more (hermes requests finding:${issue.check} host:${issue.host})`);
       }
       io.err(`${data.issues.length} issue${data.issues.length === 1 ? '' : 's'} in ${data.scanned} requests.`);
+      note(data.secretsHidden);
       return 0;
     }
     case 'export': {
       const { values, positionals } = parseCommandArgs(args, { ...FILTER_OPTIONS, output: { type: 'string', short: 'o' } });
       const file = values.output || (positionals[0] && /\.(har|json)$/i.test(positionals[0]) ? positionals.shift() : undefined);
       const har = await api('GET', '/har', {
-        query: { filter: buildFilter(values, positionals), since: values.since, noStatic: values['no-static'] },
+        query: { filter: buildFilter(values, positionals), since: values.since, noStatic: values['no-static'], reveal: values.reveal },
       });
       const text = JSON.stringify(har, null, 2);
-      if (!file) return io.out(text), 0;
+      // A HAR is made to be passed on: say that this one cannot be replayed elsewhere.
+      const hiddenAdvice = 'the file is safe to share but will not replay elsewhere, --reveal writes the values';
+      if (!file) return io.out(text), note(har.log._secretsHidden, hiddenAdvice), 0;
       fs.writeFileSync(file, text, 'utf8');
       io.out(`Wrote ${har.log.entries.length} requests to ${file}`);
+      note(har.log._secretsHidden, hiddenAdvice);
       return 0;
     }
     case 'import': {

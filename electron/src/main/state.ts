@@ -1,5 +1,6 @@
-import type { ProxyEntry, ProxySettings, Rule } from './types';
+import type { ListenOverride, ProxyEntry, ProxySettings, Rule } from './types';
 import { HISTORY_LIMIT, PROXY_PORT_START } from './constants';
+import { secretVault } from './secrets';
 
 const entries: ProxyEntry[] = [];
 const entryIdByUrl = new Map<string, string>();
@@ -7,12 +8,13 @@ let rules: Rule[] = [];
 let caCertPath: string | null = null;
 let proxyInstance: { stop?: (...args: any[]) => void } | null = null;
 let proxyPort = PROXY_PORT_START;
-let proxyHost = 'localhost';
+let proxyHost = '127.0.0.1';
 let rulesFilePath: string | null = null;
 let proxySettings: ProxySettings = {
-  listenOnAllInterfaces: true,
+  listenOnAllInterfaces: false,
   maxCaptureBodySizeMb: 5,
 };
+let listenOverride: ListenOverride = null;
 
 export const getEntries = () => entries;
 
@@ -73,6 +75,8 @@ export const setCapturePaused = (paused: boolean) => {
 export const clearEntries = () => {
   entries.splice(0, entries.length);
   entryIdByUrl.clear();
+  // The placeholders handed out for this traffic stop working with it.
+  secretVault.forget();
 };
 
 export const getEntryById = (entryId: string) => entries.find((entry) => entry.id === entryId);
@@ -118,3 +122,12 @@ export const getProxySettings = (): ProxySettings => ({ ...proxySettings });
 export const setProxySettings = (nextSettings: ProxySettings) => {
   proxySettings = nextSettings;
 };
+
+export const getListenOverride = () => listenOverride;
+
+export const setListenOverride = (next: ListenOverride) => {
+  listenOverride = next;
+};
+
+/** Whether the proxy accepts other machines: the saved setting, unless this run was started with its own choice. */
+export const listensOnAllInterfaces = () => (listenOverride ? listenOverride === 'lan' : proxySettings.listenOnAllInterfaces);

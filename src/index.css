@@ -349,6 +349,12 @@ body {
   accent-color: #60a5fa;
 }
 
+.setup-text .setup-hint {
+  margin: -0.5rem 0 0.9rem;
+  color: #94a3b8;
+  font-size: 0.82rem;
+}
+
 .setup-field {
   display: grid;
   gap: 0.35rem;

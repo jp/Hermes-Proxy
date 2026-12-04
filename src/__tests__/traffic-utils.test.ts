@@ -36,6 +36,33 @@ describe('parseFilter', () => {
     expect(parseFilter('   ')).toEqual([]);
     expect(parseFilter('-')).toEqual([{ field: null, value: '-', negate: false }]);
   });
+
+  it('keeps the spaces of a quoted value, and only of a quoted value', () => {
+    const values = (filter: string) => parseFilter(filter).map((term) => term.value);
+    expect(values('"two words" host:"a b" tail')).toEqual(['two words', 'a b', 'tail']);
+    expect(values('one\ttwo\nthree')).toEqual(['one', 'two', 'three']);
+    // Quoted values need no space between them, and an empty one is no term at all.
+    expect(values('"a b""c d"')).toEqual(['a b', 'c d']);
+    expect(values('host:"" tail')).toEqual(['tail']);
+    // A quote that is never closed, or that does not start a value, is an ordinary character.
+    expect(values('"two words')).toEqual(['"two', 'words']);
+    expect(values('ab"c d"')).toEqual(['ab"c', 'd"']);
+    expect(parseFilter('-host:"two words')).toEqual([
+      { field: 'host', value: '"two', negate: true },
+      { field: null, value: 'words', negate: false },
+    ]);
+  });
+
+  it('reads a very long filter in a time that follows its length', () => {
+    // The shapes a backtracking regular expression is slow on: long runs, and quotes that never close.
+    const filters = ['0'.repeat(300_000), '0:"'.repeat(100_000), '"0 '.repeat(100_000), `${'" '.repeat(150_000)}"`];
+    const started = performance.now();
+    expect(parseFilter(filters[0])).toHaveLength(1);
+    expect(parseFilter(filters[1])).toHaveLength(50_000);
+    expect(parseFilter(filters[2])).toHaveLength(100_000);
+    expect(parseFilter(filters[3])).toHaveLength(75_001);
+    expect(performance.now() - started).toBeLessThan(2000);
+  });
 });
 
 describe('matchesFilter', () => {
@@ -66,6 +93,37 @@ describe('matchesFilter', () => {
     expect(matches('host:*.example.com', entry({ host: 'example.com' }))).toBe(false);
     expect(matches('host:example', entry())).toBe(true);
     expect(matches('host:api.*', entry({ host: 'api.other.org' }))).toBe(true);
+  });
+
+  it('matches a wildcard pattern against the whole value', () => {
+    const host = (pattern: string, value: string) => matches(`host:${pattern}`, entry({ host: value }));
+    expect(host('*', 'anything.example.com')).toBe(true);
+    // Anchored at both ends.
+    expect(host('*.example.com', 'api.example.com.evil.org')).toBe(false);
+    expect(host('api.*', 'xapi.example.com')).toBe(false);
+    // The pieces are found in order, and never share a character.
+    expect(host('api.*.com', 'api.example.com')).toBe(true);
+    expect(host('*b*a*', 'ab')).toBe(false);
+    expect(host('*b*a*', 'cba.org')).toBe(true);
+    expect(host('a*a', 'a')).toBe(false);
+    expect(host('a*a', 'aa')).toBe(true);
+    expect(host('ab*bc', 'abc')).toBe(false);
+    expect(host('a**b', 'ab')).toBe(true);
+    // Case is ignored; everything but `*` is taken as written.
+    expect(host('*.EXAMPLE.com', 'API.example.COM')).toBe(true);
+    expect(host('a.c*', 'abc.org')).toBe(false);
+    expect(host('a.c*', 'a.c.org')).toBe(true);
+    expect(matches('path:/v1/*?page=*', entry())).toBe(true);
+    expect(matches('path:/v(1|2)/*', entry())).toBe(false);
+  });
+
+  it('answers at once on a pattern with many wildcards', () => {
+    // As a regular expression, the first pattern took two minutes on 400 characters.
+    const started = performance.now();
+    expect(matches('path:*a*a*a*a*a*a*a*a*b', entry({ path: `/${'a'.repeat(50_000)}`, query: '' }))).toBe(false);
+    expect(matches('path:*a*a*a*a*a*a*a*a*b', entry({ path: `/${'a'.repeat(50_000)}b`, query: '' }))).toBe(true);
+    expect(matches('path:*/*/*/*/x', entry({ path: '/'.repeat(5_000), query: '' }))).toBe(false);
+    expect(performance.now() - started).toBeLessThan(1000);
   });
 
   it('matches path including query, and content type', () => {

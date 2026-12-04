@@ -45,7 +45,7 @@ A free, open-source desktop intercepting proxy for debugging APIs, mobile apps, 
 - Open a pre-configured browser (Chrome, Chrome Canary, Chromium, Edge, Brave, Vivaldi, Opera, Firefox) in its own profile, with no system changes
 - HTTP, HTTPS and WebSocket interception through an [mockttp](https://github.com/httptoolkit/mockttp)-powered proxy
 - Auto-generated local certificate authority, exportable from the Setup tab
-- Listen on all interfaces to capture phones, tablets, VMs and other devices on your network
+- Listen on all interfaces to capture phones, tablets, VMs and other devices on your network (off by default: the proxy only accepts this computer until you turn it on)
 - Pause / resume recording without stopping the proxy
 - Requests are listed as soon as they start (pending), and stay listed when they fail: aborted by the client, closed by a rule, or answered by Hermes itself because the server could not be reached (that 502 is marked as not coming from the server)
 - TLS handshakes a client gives up on are listed per host, with the likely cause: the client does not trust the Hermes CA, or it pins the server certificate. Repeated attempts share one row
@@ -67,14 +67,14 @@ A free, open-source desktop intercepting proxy for debugging APIs, mobile apps, 
 - Delete individual requests or clear the whole session
 
 **Analyse**
-- Findings tab: passive security checks on everything captured, with nothing extra sent. Covers credentials over HTTP, mixed content, session cookie flags, CORS, missing or weak security headers and CSP, leaked API keys and private keys, JWT weaknesses (`alg: none`, no expiry, long lifetimes), tokens in URLs, SQL errors, stack traces, exposed files (`.env`, `.git`, backups, actuator), directory listings and source maps
+- Findings tab: passive security checks on everything captured, with nothing extra sent. Covers credentials over HTTP, mixed content, session cookie flags, CORS, missing or weak security headers and CSP, leaked API keys and private keys, JWT weaknesses (`alg: none`, no expiry, long lifetimes), tokens in URLs, guessable session identifiers, SQL errors, stack traces, framework debug pages and the Werkzeug debugger, system file contents (`/etc/passwd`), GraphQL introspection, exposed files (`.env`, `.git`, backups, actuator), directory listings and source maps. Issues are grouped per host and port
 - Leads to test by hand: reflected parameters (XSS), redirects driven by a parameter (open redirect), authenticated requests addressing objects by ID (IDOR), admin and API docs endpoints, server errors
 - Findings are grouped by check, host and subject (cookie, parameter, path template); open the affected requests in one click, mark issues reviewed, or copy a Markdown report
 - Risk column in the traffic table, and `finding:` / `severity:` filter terms
 - Hosts whose HTTPS could not be decrypted are reported as a finding, so that "no findings" for them reads as "not inspected" rather than "clean"
 
 **Automate**
-- `hermes` command-line client for scripts and AI agents: start the proxy without a window, run a command through it, list / inspect / wait for / replay requests, add rules, read findings. See [Command line](#command-line-for-scripts-and-ai-agents)
+- `hermes` command-line client for scripts and AI agents: start the proxy without a window, run a command through it, list / inspect / wait for / replay requests, add rules, read findings. Passwords, tokens and cookies are shown as placeholders that a replay can still use. See [Command line](#command-line-for-scripts-and-ai-agents)
 
 ## Getting started
 
@@ -115,17 +115,17 @@ Hermes listens on port `8000` by default. The exact address is shown at the top 
 
 ```bash
 # A single command
-curl -x http://localhost:8000 https://httpbin.org/get
+curl -x http://127.0.0.1:8000 https://httpbin.org/get
 
 # Most CLI tools and SDKs honor the standard proxy variables
-export HTTP_PROXY=http://localhost:8000
-export HTTPS_PROXY=http://localhost:8000
+export HTTP_PROXY=http://127.0.0.1:8000
+export HTTPS_PROXY=http://127.0.0.1:8000
 
 # Launch a desktop app with the proxy set (macOS)
-HTTPS_PROXY=http://localhost:8000 open -a "Some App"
+HTTPS_PROXY=http://127.0.0.1:8000 open -a "Some App"
 ```
 
-For browsers, set `localhost:8000` as the HTTP and HTTPS proxy in your system or browser network settings. For a phone or another machine, enable **Listen on all interfaces** in Setup and use this computer's LAN IP.
+For browsers, set `127.0.0.1:8000` as the HTTP and HTTPS proxy in your system or browser network settings. For a phone or another machine, enable **Listen on all interfaces** in Setup (or start with `hermes start --lan`) and use this computer's LAN IP. Anything on that network can then use the proxy, so turn it off when you are done.
 
 ### Trust the certificate (HTTPS only)
 
@@ -211,7 +211,7 @@ npm link            # puts `hermes` on your PATH (or call ./bin/hermes.js direct
 A typical loop:
 
 ```bash
-hermes start                                  # proxy in the background, no window (uses the open app if there is one)
+hermes start                                  # proxy in the background, no window, this computer only (uses the open app if there is one)
 hermes run -- curl https://api.example.com/v2/cart     # proxy + CA variables set for that command only
 # hermes: 1 request captured: api.example.com (1).            <- report on stderr; --quiet turns it off
 eval "$(hermes env)"                          # ...or for the whole shell
@@ -219,9 +219,9 @@ eval "$(hermes env)"                          # ...or for the whole shell
 hermes requests host:api.example.com --no-static --since 5m
 # 66b49a5d 11:05:11 200 POST https://api.example.com/v2/cart  [application/json, 371B, 68ms]
 
-hermes request 66b49a5d                       # headers, bodies (first 4000 characters), findings
+hermes request 66b49a5d                       # headers, bodies (first 4000 characters), findings; secrets as {{secret:N}}
 hermes request 66b49a5d --response-body | jq .   # the full body, nothing else
-hermes replay 66b49a5d -H "Authorization: Bearer other" --body '{"qty":2}'
+hermes replay 66b49a5d --body '{"qty":2}'     # sent with the captured cookies and tokens, which are never printed
 
 hermes wait method:POST path:/v2/checkout --timeout 60   # blocks until it happens; exit code 124 on timeout
 hermes rules add --host api.example.com --url /v2/cart --respond 500 --respond-body '{"error":"boom"}'
@@ -250,7 +250,27 @@ Requests are listed from the moment they start, so the status column of `hermes 
 
 `hermes wait` returns once a matching request has its response, or has failed. It stops early with exit code `4` when the client refuses TLS for a host the filter names, instead of running into the timeout.
 
-The CLI talks to the app over a Unix socket in `~/.hermes-proxy/` (a named pipe on Windows) that only your user can open. Nothing is exposed on the network, but keep in mind that anything able to run `hermes` as you can read captured traffic, credentials included. With the app open, the CLI and the window show the same session: requests replayed or rules added from the command line appear in the UI.
+#### Secrets stay out of the output
+
+What `hermes` prints usually ends up in a log, a CI transcript or the context of an AI agent, so credentials are replaced by placeholders:
+
+```bash
+hermes request 66b49a5d
+# POST https://api.example.com/v2/cart?api_key={{secret:3}}
+# authorization: Bearer {{secret:1}}
+# cookie: session={{secret:2}}; theme=dark
+# ...
+# hermes: 3 secrets hidden as {{secret:N}}: "hermes replay" accepts the placeholders, --reveal shows the values.
+```
+
+- A value has the **same placeholder everywhere**: the token a login returned and the `Authorization` header of the next request both read `{{secret:1}}`, so a session can be followed without seeing it.
+- **Replay puts the values back.** `hermes replay <id>` resends the captured credentials as they were, and placeholders work in `--url`, `-H` and `--body` (`hermes replay 66b49a5d -H "X-Api-Key: {{secret:3}}"`). Whoever drives the replay never has the value.
+- `--reveal` prints the real values, on `requests`, `request`, `wait`, `replay`, `findings` and `export`. JSON answers carry a `secretsHidden` count (`log._secretsHidden` in a HAR) when something was replaced.
+- Numbers are never reused, and placeholders stop working when the traffic they came from is cleared. Rules are saved to disk, so they take real values only.
+
+Hidden: credentials in headers (`Authorization`, `Cookie`, `Set-Cookie`, API key and CSRF headers), fields named like credentials (`password`, `access_token`, `client_secret`...) in URLs, forms, JSON, XML and HTML, well-known token formats (JWT, private keys, AWS / GitHub / Slack / Stripe / Google / OpenAI / Anthropic keys), and any such value wherever else it shows up in the capture. This is a best effort, not a guarantee: a secret under an unusual name and in an unknown format is not recognised, and binary bodies are not looked into. It also guards against exposure by accident, not against a caller that wants the values: `--reveal` is one flag away, and a replay can send a secret to any URL. The app's own window always shows everything.
+
+The CLI talks to the app over a Unix socket in `~/.hermes-proxy/` (a named pipe on Windows) that only your user can open. Nothing is exposed on the network, and `hermes start` makes the proxy itself listen on this computer only (`hermes start --lan` to accept other devices). Keep in mind that anything able to run `hermes` as you can read captured traffic, credentials included, with `--reveal`. With the app open, the CLI and the window show the same session: requests replayed or rules added from the command line appear in the UI.
 
 To let an agent know about it, add a line such as this to your `CLAUDE.md` / `AGENTS.md`:
 

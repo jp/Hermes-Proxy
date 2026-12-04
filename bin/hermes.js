@@ -2,6 +2,16 @@
 // Command-line client for Hermes Proxy. The implementation is electron/src/cli.ts.
 const path = require('path');
 
+// A shell set up with "hermes env" has NODE_USE_ENV_PROXY=1, and Node then prints an "experimental"
+// warning each time it starts. This client talks to a local socket, not through the proxy: keep that
+// one warning out of its output, which agents read.
+const warningListeners = process.listeners('warning');
+process.removeAllListeners('warning');
+process.on('warning', (warning) => {
+  if (warning && warning.code === 'UNDICI-EHPA') return;
+  for (const listener of warningListeners) listener.call(process, warning);
+});
+
 const cliPath = path.join(__dirname, '..', 'electron', 'dist', 'electron', 'src', 'cli.js');
 let cli;
 try {

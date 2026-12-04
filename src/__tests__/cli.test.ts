@@ -25,6 +25,8 @@ import {
   formatCaptureReport,
   formatDetail,
   formatSummaryLine,
+  hiddenSecretsNote,
+  launchFlags,
   parseCommandArgs,
   run,
   shortId,
@@ -304,8 +306,9 @@ describe('hermes CLI', () => {
       if (!(key in responses)) throw new CliError(`unexpected call ${key}`);
       return responses[key];
     };
-    const io = { out: (text: string) => out.push(text), err: (text: string) => err.push(text) };
-    return { calls, out, err, exec: (...argv: string[]) => run(argv, api, io) };
+    const raw: string[] = [];
+    const io = { out: (text: string) => out.push(text), err: (text: string) => err.push(text), raw: (text: string) => raw.push(text) };
+    return { calls, out, err, raw, exec: (...argv: string[]) => run(argv, api, io) };
   };
 
   it('keeps negative filter terms out of option parsing', () => {
@@ -386,6 +389,114 @@ describe('hermes CLI', () => {
       body: '{}',
     });
     expect(cli.out[0]).toContain('--- response 200');
+  });
+
+  it('asks for placeholders by default and for the values with --reveal', async () => {
+    const detail = buildEntryDetail(entry());
+    const responses = {
+      'GET /entries': { total: 1, matched: 1, entries: [] },
+      'GET /entries/abcd1234': detail,
+      'GET /entries/abcd1234/body': { text: 'body' },
+      'GET /entries/abcd1234/curl': { text: 'curl' },
+      'POST /entries/abcd1234/replay': detail,
+      'GET /wait': { timedOut: false, entries: [] },
+      'GET /findings': { scanned: 0, issues: [] },
+      'GET /har': { log: { entries: [] } },
+    };
+    const commands = [
+      ['requests'],
+      ['request', 'abcd1234'],
+      ['request', 'abcd1234', '--response-body'],
+      ['request', 'abcd1234', '--curl'],
+      ['replay', 'abcd1234'],
+      ['wait'],
+      ['findings'],
+      ['findings', '--markdown'],
+      ['export'],
+    ];
+    for (const command of commands) {
+      const plain = harness(responses);
+      expect(await plain.exec(...command)).toBe(0);
+      expect(plain.calls[0].query?.reveal, command.join(' ')).toBeUndefined();
+      expect(plain.err.join('')).not.toContain('secret');
+      const revealed = harness(responses);
+      expect(await revealed.exec(...command, '--reveal')).toBe(0);
+      expect(revealed.calls[0].query?.reveal, command.join(' ')).toBe(true);
+    }
+  });
+
+  it('says when secrets were hidden, and how to use or see them', async () => {
+    const detail = { ...buildEntryDetail(entry()), secretsHidden: 2 };
+    const responses = {
+      'GET /entries': { total: 1, matched: 1, entries: [summarizeEntry(entry())], secretsHidden: 1 },
+      'GET /entries/abcd1234': detail,
+      'GET /entries/abcd1234/body': { text: '{"token":"{{secret:4}}"}', secretsHidden: 1 },
+      'GET /entries/abcd1234/curl': { text: "curl -H 'cookie: sid={{secret:2}}' https://api.example.com/", secretsHidden: 1 },
+      'POST /entries/abcd1234/replay': detail,
+      'GET /har': { log: { entries: [], _secretsHidden: 3 } },
+    };
+    const note = 'hermes: 2 secrets hidden as {{secret:N}}: "hermes replay" accepts the placeholders, --reveal shows the values.';
+
+    const shown = harness(responses);
+    await shown.exec('request', 'abcd1234');
+    expect(shown.err).toEqual([note]);
+    const replayed = harness(responses);
+    await replayed.exec('replay', 'abcd1234');
+    expect(replayed.err).toEqual([note]);
+    const listed = harness(responses);
+    await listed.exec('requests');
+    expect(listed.err[1]).toContain('hermes: 1 secret hidden as {{secret:N}}');
+
+    // A body goes to a file or to jq as it is; the note stays out of it.
+    const body = harness(responses);
+    await body.exec('request', 'abcd1234', '--response-body');
+    expect(body.raw).toEqual(['{"token":"{{secret:4}}"}']);
+    expect(body.out).toEqual([]);
+    expect(body.err[0]).toContain('1 secret hidden');
+
+    // What cannot be used as printed says so.
+    const curl = harness(responses);
+    await curl.exec('request', 'abcd1234', '--curl');
+    expect(curl.err[0]).toContain('this command will not work as printed. "hermes replay abcd1234" sends the real request');
+    const exported = harness(responses);
+    await exported.exec('export');
+    expect(exported.err[0]).toContain('3 secrets hidden as {{secret:N}}: the file is safe to share but will not replay elsewhere');
+
+    // With --json the count is in the answer, and stderr stays quiet.
+    const json = harness(responses);
+    await json.exec('request', 'abcd1234', '--json');
+    expect(JSON.parse(json.out[0]).secretsHidden).toBe(2);
+    expect(json.err).toEqual([]);
+    expect(hiddenSecretsNote(0)).toBe('');
+    expect(hiddenSecretsNote(undefined)).toBe('');
+  });
+
+  it('starts for this computer only unless asked to accept other devices', async () => {
+    expect(launchFlags({})).toEqual(['--headless', '--local-only']);
+    expect(launchFlags({ window: true })).toEqual(['--local-only']);
+    expect(launchFlags({ lan: true })).toEqual(['--headless', '--lan']);
+
+    const status = { version: '1.0.0', pid: 1, ready: true, proxyUrl: 'http://127.0.0.1:8000', proxyPort: 8000, lanHost: null, caCertPath: '/ca.pem', requests: 0, rules: 0 };
+    const local = harness({ 'GET /status': status });
+    expect(await local.exec('start')).toBe(0);
+    expect(local.out[0]).toBe('Already running: proxy at http://127.0.0.1:8000 (this computer only), CA certificate at /ca.pem');
+    expect(local.err).toEqual([]);
+    await local.exec('status');
+    expect(local.out).toContain('proxy:    http://127.0.0.1:8000  (this computer only)');
+
+    // An instance that was opened by hand keeps its own setting: say so instead of pretending.
+    const open = harness({ 'GET /status': { ...status, lanHost: '192.168.1.20' } });
+    await open.exec('start');
+    expect(open.out[0]).toContain('(other devices: 192.168.1.20:8000)');
+    expect(open.err[0]).toContain('accepts other devices on the network');
+    await open.exec('status');
+    expect(open.out).toContain('proxy:    http://127.0.0.1:8000  (other devices: 192.168.1.20:8000)');
+    const wanted = harness({ 'GET /status': { ...status, lanHost: '192.168.1.20' } });
+    await wanted.exec('start', '--lan');
+    expect(wanted.err).toEqual([]);
+    const refused = harness({ 'GET /status': status });
+    await refused.exec('start', '--lan');
+    expect(refused.err[0]).toContain('already running for this computer only');
   });
 
   it('builds rules from flags', async () => {

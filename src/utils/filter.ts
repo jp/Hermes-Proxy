@@ -50,12 +50,41 @@ const FIELD_ALIASES: Record<string, FilterField> = {
   is: 'state',
 };
 
+const WHITESPACE = /\s/;
+const WORD = /\w/;
+
+/**
+ * Splits a filter into terms. A term ends at the next whitespace, unless its value is quoted:
+ * `"two words"` or `field:"two words"` (the quotes are dropped).
+ *
+ * Read one character at a time, not with one regular expression: the time taken grows with the
+ * length of the filter and with nothing else.
+ */
 const tokenize = (input: string) => {
   const tokens: string[] = [];
-  const re = /(-?[\w]+:)?"([^"]*)"|\S+/g;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(input))) {
-    tokens.push(match[2] !== undefined ? `${match[1] ?? ''}${match[2]}` : match[0]);
+  let index = 0;
+  while (index < input.length) {
+    if (WHITESPACE.test(input[index])) {
+      index += 1;
+      continue;
+    }
+    // A quote opens a quoted value only at the start of a term, or right after `field:` or `-field:`.
+    let quote = index;
+    if (input[quote] === '-') quote += 1;
+    const nameStart = quote;
+    while (quote < input.length && WORD.test(input[quote])) quote += 1;
+    quote = quote > nameStart && input[quote] === ':' ? quote + 1 : index;
+    const closing = input[quote] === '"' ? input.indexOf('"', quote + 1) : -1;
+    if (closing !== -1) {
+      tokens.push(input.slice(index, quote) + input.slice(quote + 1, closing));
+      index = closing + 1;
+      continue;
+    }
+    // Not quoted, or the quote is never closed: the term is what comes before the next whitespace.
+    let end = index;
+    while (end < input.length && !WHITESPACE.test(input[end])) end += 1;
+    tokens.push(input.slice(index, end));
+    index = end;
   }
   return tokens;
 };
@@ -80,11 +109,32 @@ export const parseFilter = (input: string): FilterTerm[] =>
     })
     .filter((term) => term.value.length > 0);
 
-const wildcardToRegExp = (pattern: string) =>
-  new RegExp(`^${pattern.split('*').map((part) => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`, 'i');
+/**
+ * Whether `pattern`, which has at least one `*`, covers the whole of `actual`: `*` stands for any run
+ * of characters, the rest must be there as written, case ignored.
+ *
+ * Each piece between two `*` is looked up once, left to right. The pattern used to be turned into a
+ * regular expression, which took minutes to say no to `*a*a*a*a*b` on a few hundred characters.
+ */
+const matchWildcard = (actual: string, pattern: string) => {
+  const text = actual.toLowerCase();
+  const pieces = pattern.toLowerCase().split('*');
+  const first = pieces[0];
+  const last = pieces[pieces.length - 1];
+  // Where the last piece starts: the pieces before it must fit before that point.
+  const end = text.length - last.length;
+  if (end < first.length || !text.startsWith(first) || !text.endsWith(last)) return false;
+  let from = first.length;
+  for (const piece of pieces.slice(1, -1)) {
+    const at = text.indexOf(piece, from);
+    if (at === -1 || at + piece.length > end) return false;
+    from = at + piece.length;
+  }
+  return true;
+};
 
 const matchText = (actual: string, pattern: string) => {
-  if (pattern.includes('*')) return wildcardToRegExp(pattern).test(actual);
+  if (pattern.includes('*')) return matchWildcard(actual, pattern);
   return actual.toLowerCase().includes(pattern.toLowerCase());
 };
 

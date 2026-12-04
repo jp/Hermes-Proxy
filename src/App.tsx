@@ -69,9 +69,10 @@ function App() {
   const [reviewedIssueKeys, setReviewedIssueKeys] = useState<string[]>(() =>
     loadPreference('reviewedFindings', [], isStringArray),
   );
-  const [proxyHost, setProxyHost] = useState('localhost');
+  const [proxyHost, setProxyHost] = useState('127.0.0.1');
   const [proxyPort, setProxyPort] = useState(8000);
-  const [listenOnAllInterfaces, setListenOnAllInterfaces] = useState(true);
+  const [listenOnAllInterfaces, setListenOnAllInterfaces] = useState(false);
+  const [listenOverride, setListenOverride] = useState<'local' | 'lan' | null>(null);
   const [maxCaptureBodySizeMb, setMaxCaptureBodySizeMb] = useState(5);
   const [settingsBusy, setSettingsBusy] = useState(false);
   const [splitPercent, setSplitPercent] = useState(() => loadPreference('splitPercent', 55, isSplitPercent));
@@ -315,6 +316,7 @@ function App() {
         if (typeof settings?.listenOnAllInterfaces === 'boolean') {
           setListenOnAllInterfaces(settings.listenOnAllInterfaces);
         }
+        setListenOverride(settings?.listenOverride ?? null);
         if (typeof settings?.maxCaptureBodySizeMb === 'number' && Number.isFinite(settings.maxCaptureBodySizeMb)) {
           setMaxCaptureBodySizeMb(settings.maxCaptureBodySizeMb);
         }
@@ -1039,6 +1041,7 @@ function App() {
           caDetails={caDetails}
           onExportCa={() => window.electronAPI?.exportCaCertificate?.()}
           listenOnAllInterfaces={listenOnAllInterfaces}
+          listenOverride={listenOverride}
           onListenOnAllInterfacesChange={handleListenOnAllInterfacesChange}
           maxCaptureBodySizeMb={maxCaptureBodySizeMb}
           onMaxCaptureBodySizeChange={handleMaxCaptureBodySizeChange}
