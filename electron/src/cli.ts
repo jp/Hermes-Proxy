@@ -39,7 +39,19 @@ Proxy
   status                     Proxy address, CA certificate path, capture state
   env                        Print "export ..." lines that route a shell through the proxy
   run -- <command...>        Run a command through the proxy, then report what was captured
-  browser [<id>]             List supported browsers, or open one through the proxy
+  browser [<id>]             List supported browsers, or open one through the proxy (for a person)
+
+Page (a browser that Hermes drives through the proxy; see "hermes page --help")
+  page open <url>            Open a page. Every page command reports the requests it caused
+  page snapshot              The page in a few lines: headings, links, buttons, fields, with refs
+  page click|fill|select|press|scroll|back|reload|wait   Act on it
+  page text|html|extract|lists|eval|screenshot           Read it
+  find <text> [filter]       Which captured request or response carries this text, and where
+
+Testing (see "hermes probe --help")
+  surface [filter]           Every endpoint captured, the inputs it takes, what is known about it
+  probe <id>                 Send each input of a request again with test payloads, report what reacts
+  scope [add|rm <host>]      The hosts "probe" may send payloads to
 
 Traffic
   requests [filter]          List captured requests (most recent 50, oldest first)
@@ -115,6 +127,94 @@ as sensitive. The app's own window always shows everything. Rules cannot use pla
 Request ids can be shortened to the 8 characters shown by "hermes requests".
 Exit codes: 0 ok, 1 error, 2 usage, 3 Hermes Proxy is not running, 4 wait blocked by a TLS refusal,
 124 wait timed out. "hermes run" exits with the command's own code.
+`;
+
+export const PAGE_HELP = `hermes page - drive a browser through the proxy
+
+Hermes starts a Chromium-family browser without a window, in its own profile (logins are kept), and
+sends everything it does through the proxy. Each command waits for the page to finish reacting, then
+lists the requests the action caused, with the ids "hermes request" and "hermes replay" take.
+
+  hermes page open <url> [--show] [--browser <id>]
+                             --show: with a window, to watch or to log in by hand
+  hermes page snapshot [<target>] [--text] [--max <n>]
+                             Headings and what can be acted on, each with a ref (e12).
+                             --text adds the text in between; <target> describes that part only
+  hermes page click <target>
+  hermes page fill <target> <text> [--enter]     Replaces what the field holds; {{secret:N}} works
+  hermes page select <target> <option>           A <select>, by option text or value
+  hermes page press <key>                        Enter, Tab, Escape, ArrowDown, PageDown, a letter…
+  hermes page scroll [down|up|top|bottom|<target>]
+  hermes page back | forward | reload
+  hermes page wait [<target>]                    Until the element is there (and the page is quiet)
+  hermes page text [<target>]                    The text a person would read
+  hermes page html [<target>]
+  hermes page lists                              Repeated blocks (cards, rows, results): a selector for
+                                                 the rows and ready-made --field lines for their parts
+  hermes page extract <rows> [--field <name>=<selector>[@<attr>]]... [--limit <n>]
+                             One JSON object per row. Without --field: its text and first link.
+                             "price=.price"  "link=a@href"  "id=@data-id" (attribute of the row itself)
+  hermes page eval <javascript>                  Its value, as JSON (promises are awaited)
+  hermes page screenshot <file.png> [--full]
+  hermes page status | close
+
+<target> is a ref from the last snapshot (e12), text=Sign in, or a CSS selector.
+Options for all: --json, --timeout <seconds> (default 30), --reveal.
+
+Scraping: prefer the API to the page
+  hermes page open https://shop.example/products      # lists the fetch/XHR calls the page made
+  hermes find "12.99"                                 # -> GET /api/products  response $.items[3].price
+  hermes request <id> --response-body | jq '.items[] | {name, price}'
+  hermes replay <id> --url "https://shop.example/api/products?page=2" --json
+When the data is only in the HTML:
+  hermes page lists                                   # proposes the rows selector and the fields
+  hermes page extract "ul.results > li" --field name=h3 --field price=.price --field link=a@href
+  hermes page click text=Next && hermes page extract …
+
+Limits: one page at a time (a link that opens a new tab opens in place), no content of iframes,
+Chromium-family browsers only. Dialogs (alert, confirm) are accepted and reported.
+`;
+
+export const PROBE_HELP = `hermes probe - find what reacts, without reading every response
+
+  hermes surface [filter] [--all] [--json]
+        One line per endpoint (method and path, numbers in the path folded into {id}), with the id of
+        its latest request, then its inputs: where each is (query, form, json, graphql), a value seen,
+        its kind, whether it came back in the response. Endpoints with findings and inputs come first;
+        those with neither are counted, and listed with --all.
+
+  hermes scope                 List the hosts that may be probed
+  hermes scope add <host>      example.com (any port), example.com:8443, *.example.com
+  hermes scope rm <host>
+        A probe sends attack payloads. Add a host only if you are allowed to test it.
+        This computer (localhost, 127.0.0.1) is always in scope.
+
+  hermes probe <id> [--param <name>]... [--checks <list>] [--max-requests <n>] [--json]
+        Sends the request again as captured (twice, to know what changes by itself), then once per
+        input and payload, with the captured cookies and tokens. Reports only the inputs whose answer
+        shows something, each with the id of the request that shows it.
+        --param          Only these inputs (repeatable). Default: all of them
+        --checks         Among: sqli, xss, traversal, redirect, eval, cmd, template. Default: all
+        --max-requests   Default 200. About 15 requests per input
+
+What it looks for
+  sqli       a quote that causes a database error; a true and a false condition that answer differently
+  xss        < > " ' coming back unescaped in an HTML page
+  traversal  /etc/passwd returned, on inputs that look like a file name
+  redirect   a Location header taken from the input, on inputs that look like an address
+  eval       6007*7 coming back as 42049
+  cmd        a shell printing the result of an echo
+  template   {{6007*7}}, \${6007*7} or <%= 6007*7 %> coming back evaluated
+Any payload that causes a 5xx or a stack trace the original did not have is reported as well.
+"confirmed": the response shows it. "likely": inferred from two answers that differ.
+
+Not covered: anything that only shows by its delay or on another channel (blind injection, SSRF),
+stored payloads, access control. The payloads read and compute; none writes or deletes.
+The requests a probe sends are captured like any other: "hermes request <id>" shows them.
+
+  hermes surface host:shop.example
+  hermes scope add shop.example
+  hermes probe 9b3ee334 --param id
 `;
 
 export const RULES_HELP = `hermes rules - change matching traffic on the fly
@@ -257,6 +357,191 @@ export const formatSummaryLine = (entry: EntrySummary) => {
   else if (entry.error) extras.push(`error: ${entry.error}`);
   if (entry.severity) extras.push(`finding:${entry.severity}`);
   return `${parts.join(' ')}  [${extras.join(', ')}]`;
+};
+
+export interface SurfaceEndpointLine {
+  site: string;
+  method: string;
+  path: string;
+  requests: number;
+  statuses: number[];
+  type: string;
+  authenticated: 'yes' | 'no' | 'mixed';
+  params: Array<{ in: string; name: string; kind: string; example: string; values: number; reflected: boolean }>;
+  severity: string | null;
+  checks: string[];
+  entryId: string;
+}
+
+/** Endpoints grouped by site. Those with no input and no finding take one line together, unless `all`. */
+export const formatSurface = (endpoints: SurfaceEndpointLine[], all = false) => {
+  const lines: string[] = [];
+  const sites = new Map<string, SurfaceEndpointLine[]>();
+  for (const endpoint of endpoints) sites.set(endpoint.site, [...(sites.get(endpoint.site) || []), endpoint]);
+  sites.forEach((list, site) => {
+    lines.push(`${site}  (${pluralize(list.length, 'endpoint')})`);
+    const plain: SurfaceEndpointLine[] = [];
+    for (const endpoint of list) {
+      if (!all && !endpoint.params.length && !endpoint.checks.length) {
+        plain.push(endpoint);
+        continue;
+      }
+      const facts = [pluralize(endpoint.requests, 'request'), endpoint.statuses.join('/') || 'no status'];
+      if (endpoint.type) facts.push(endpoint.type);
+      if (endpoint.authenticated !== 'no') facts.push(endpoint.authenticated === 'yes' ? 'auth' : 'auth on some');
+      const known = endpoint.checks.length ? `  [${endpoint.severity}: ${endpoint.checks.join(', ')}]` : '';
+      lines.push(`  ${shortId(endpoint.entryId)} ${endpoint.method.padEnd(4)} ${endpoint.path}  ${facts.join(', ')}${known}`);
+      const places = new Map<string, string[]>();
+      for (const param of endpoint.params) {
+        const notes = [param.kind];
+        if (param.values > 1) notes.push(`${param.values} values`);
+        if (param.reflected) notes.push('reflected');
+        const shown = `${param.name}=${param.example} (${notes.join(', ')})`;
+        places.set(param.in, [...(places.get(param.in) || []), shown]);
+      }
+      places.forEach((params, place) => lines.push(`      ${place}: ${params.join('  ')}`));
+    }
+    if (plain.length) {
+      const paths = plain.slice(0, 8).map((endpoint) => `${endpoint.method} ${endpoint.path}`);
+      lines.push(`  ${plain.length} more with no input and no finding: ${paths.join(', ')}${plain.length > 8 ? ', …' : ''}`);
+    }
+  });
+  return lines.join('\n');
+};
+
+export interface ProbeReportView {
+  target: { id: string; method: string; url: string };
+  baseline: { status: number | null; size: number; stable: boolean };
+  tried: string[];
+  skipped: string[];
+  requests: number;
+  anomalies: Array<{ in: string; name: string; kind: string; title: string; confidence: string; payload: string; evidence: string; entryId: string }>;
+  notes: string[];
+  secretsHidden?: number;
+}
+
+export const formatProbeReport = (report: ProbeReportView) => {
+  const lines = [
+    `Probed ${report.target.method} ${report.target.url}: ${pluralize(report.tried.length, 'input')}, ${pluralize(report.requests, 'request')}. ` +
+      `As captured it answers ${report.baseline.status ?? 'nothing'}, ${formatBytes(report.baseline.size)}.`,
+  ];
+  for (const anomaly of report.anomalies) {
+    lines.push(`[${anomaly.confidence}] ${anomaly.in} ${anomaly.name}: ${anomaly.title}  (${anomaly.kind}, request ${shortId(anomaly.entryId)})`);
+    lines.push(`    sent: ${anomaly.payload}`);
+    lines.push(`    ${anomaly.evidence}`);
+  }
+  const reacted = new Set(report.anomalies.map((anomaly) => `${anomaly.in} ${anomaly.name}`));
+  const quiet = report.tried.filter((input) => !reacted.has(input));
+  if (quiet.length) lines.push(`Nothing unusual from: ${quiet.join(', ')}`);
+  if (report.skipped.length) lines.push(`Not tried: ${report.skipped.join(', ')}`);
+  lines.push(...report.notes);
+  return lines.join('\n');
+};
+
+export interface PageRequestLine {
+  id?: string;
+  resource: string;
+  method: string;
+  url: string;
+  status: number | null;
+  type?: string;
+  responseSize?: number;
+  severity?: string;
+  failed?: string;
+}
+
+export interface PageReport {
+  page: { url: string; title: string };
+  result: Record<string, any>;
+  requests: PageRequestLine[];
+  staticRequests: number;
+  dialogs: Array<{ type: string; message: string }>;
+  stillLoading: boolean;
+  secretsHidden?: number;
+}
+
+/** What an action left behind: where the page is now, and the requests the action caused. */
+export const formatPageReport = (report: PageReport) => {
+  const lines = [`page: ${report.page.title ? `${report.page.title} - ` : ''}${report.page.url || '(no address)'}`];
+  for (const dialog of report.dialogs) lines.push(`dialog: ${dialog.type} ${JSON.stringify(dialog.message)} (accepted)`);
+  if (report.stillLoading) lines.push('The page was still loading when the time ran out: "hermes page wait" gives it more.');
+  const furniture = report.staticRequests ? `${report.requests.length ? ', ' : ''}${report.staticRequests} static not listed` : '';
+  if (!report.requests.length) {
+    lines.push(report.staticRequests ? `requests: none but ${report.staticRequests} static` : 'requests: none');
+    return lines.join('\n');
+  }
+  lines.push(`requests (${report.requests.length}${furniture}):`);
+  for (const request of report.requests) {
+    const url = request.url.length > MAX_LIST_URL ? `${request.url.slice(0, MAX_LIST_URL - 1)}…` : request.url;
+    const extras = [request.resource.toLowerCase()];
+    if (request.type) extras.push(request.type);
+    if (request.id && request.status !== null) extras.push(formatBytes(request.responseSize || 0));
+    if (request.failed) extras.push(`failed: ${request.failed}`);
+    if (request.severity) extras.push(`finding:${request.severity}`);
+    // No id: the browser answered from its cache, the proxy never saw the request.
+    const id = request.id ? shortId(request.id) : '(cached)';
+    lines.push(`  ${id.padEnd(SHORT_ID_LENGTH)} ${String(request.status ?? '---').padEnd(3)} ${request.method.padEnd(4)} ${url}  [${extras.join(', ')}]`);
+  }
+  return lines.join('\n');
+};
+
+export const formatSnapshot = (snapshot: { title: string; url: string; items: any[]; more: number; frames: number }) => {
+  const quoted = (text: string) => JSON.stringify(text);
+  const lines = [snapshot.title || '(no title)', snapshot.url];
+  for (const item of snapshot.items) {
+    if (item.kind === 'heading') {
+      lines.push(`${'#'.repeat(Math.min(item.level || 1, 6))} ${item.name}`);
+      continue;
+    }
+    if (item.kind === 'text') {
+      lines.push(`  ${item.name}`);
+      continue;
+    }
+    const parts = [`[${item.ref}]`, item.kind];
+    if (item.type) parts.push(item.type);
+    if (item.name) parts.push(quoted(item.name));
+    if (item.field) parts.push(`name=${item.field}`);
+    if (item.placeholder && item.placeholder !== item.name) parts.push(`placeholder=${quoted(item.placeholder)}`);
+    if (item.value !== undefined) parts.push(`value=${quoted(item.value)}`);
+    if (item.checked !== undefined) parts.push(item.checked ? 'checked' : 'unchecked');
+    if (item.options) parts.push(`options: ${item.options.join(' | ')}`);
+    if (item.href) parts.push(`-> ${item.href}`);
+    if (item.disabled) parts.push('(disabled)');
+    lines.push(parts.join(' '));
+  }
+  if (snapshot.more) lines.push(`… ${snapshot.more} more: "hermes page snapshot <target>" describes one part of the page, --max raises the limit.`);
+  if (snapshot.frames) lines.push(`(${pluralize(snapshot.frames, 'frame')} on this page: their content is not described)`);
+  return lines.join('\n');
+};
+
+const fieldArgument = (field: { selector: string; attr?: string }, index: number) =>
+  `--field f${index + 1}=${field.selector}${field.attr ? `@${field.attr}` : ''}`;
+
+export const formatLists = (blocks: Array<{ selector: string; count: number; sample: string; fields: Array<{ selector: string; attr?: string; sample: string }> }>) => {
+  if (!blocks.length) return 'No repeated blocks on this page. "hermes page text" reads it as text.';
+  const lines: string[] = [];
+  for (const block of blocks) {
+    lines.push(`${shellQuote(block.selector)}  ${pluralize(block.count, 'row')}, the first: ${JSON.stringify(block.sample)}`);
+    block.fields.forEach((field, index) => lines.push(`    ${shellQuote(fieldArgument(field, index).slice('--field '.length))}  ${JSON.stringify(field.sample)}`));
+  }
+  lines.push('', 'Rows as JSON: hermes page extract <rows selector> --field <name>=<selector>[@<attr>] …');
+  return lines.join('\n');
+};
+
+/** "price=.price", "link=a@href", "id=@data-id", "all=" (the row's own text). */
+export const parseFieldSpec = (spec: string) => {
+  const eq = spec.indexOf('=');
+  if (eq <= 0) throw new CliError(`Invalid --field "${spec}". Use <name>=<selector>[@<attr>].`, EXIT_USAGE);
+  const name = spec.slice(0, eq).trim();
+  let selector = spec.slice(eq + 1).trim();
+  let attr: string | undefined;
+  // An attribute selector ([data-x@y]) is not an attribute to read: only a trailing @word is.
+  const at = /@([\w:-]+)$/.exec(selector);
+  if (at) {
+    attr = at[1];
+    selector = selector.slice(0, at.index).trim();
+  }
+  return { name, ...(selector ? { selector } : {}), ...(attr ? { attr } : {}) };
 };
 
 const formatHeaders = (headers: Record<string, unknown>) =>
@@ -659,6 +944,162 @@ const rulesCommand = async (api: ApiCall, io: Io, args: string[]) => {
 };
 
 /** Runs one CLI invocation and returns its exit code. */
+const PAGE_OPTIONS = {
+  json: { type: 'boolean' },
+  reveal: { type: 'boolean' },
+  timeout: { type: 'string' },
+} as const;
+
+/** Commands that read the page: their output is the data, and what happened around it goes to stderr. */
+const PAGE_READS = new Set(['snapshot', 'text', 'html', 'lists', 'extract', 'eval', 'screenshot']);
+
+const pageCommand = async (api: ApiCall, io: Io, args: string[]): Promise<number> => {
+  const [sub = '', ...rest] = args;
+  const usage = (text: string) => new CliError(`Usage: hermes page ${text}`, EXIT_USAGE);
+  const specs: Record<string, OptionSpec> = {
+    open: { show: { type: 'boolean' }, browser: { type: 'string' } },
+    goto: { show: { type: 'boolean' }, browser: { type: 'string' } },
+    snapshot: { text: { type: 'boolean' }, max: { type: 'string' } },
+    fill: { enter: { type: 'boolean' } },
+    extract: { field: { type: 'string', multiple: true }, limit: { type: 'string', short: 'n' } },
+    screenshot: { full: { type: 'boolean' } },
+  };
+  const { values, positionals } = parseCommandArgs(rest, { ...PAGE_OPTIONS, ...(specs[sub] || {}) });
+  const [first, second] = positionals;
+  const seconds = toNumber(values.timeout, 'timeout');
+
+  let body: Record<string, unknown>;
+  switch (sub) {
+    case 'open':
+    case 'goto':
+      if (!first) throw usage('open <url> [--show] [--browser <id>]');
+      body = { action: 'goto', url: first, show: values.show, browser: values.browser };
+      break;
+    case 'snapshot':
+      body = { action: 'snapshot', target: first, includeText: values.text, max: toNumber(values.max, 'max') };
+      break;
+    case 'click':
+      if (!first) throw usage('click <target>');
+      body = { action: 'click', target: first };
+      break;
+    case 'fill':
+    case 'type':
+      if (!first || second === undefined) throw usage('fill <target> <text> [--enter]');
+      body = { action: 'fill', target: first, text: second, enter: values.enter };
+      break;
+    case 'select':
+      if (!first || second === undefined) throw usage('select <target> <option>');
+      body = { action: 'select', target: first, value: second };
+      break;
+    case 'press':
+      if (!first) throw usage('press <key>');
+      body = { action: 'press', key: first };
+      break;
+    case 'scroll':
+      body = { action: 'scroll', target: first || 'down' };
+      break;
+    case 'back':
+    case 'forward':
+    case 'reload':
+    case 'lists':
+      body = { action: sub };
+      break;
+    case 'wait':
+    case 'text':
+    case 'html':
+      body = { action: sub, target: first };
+      break;
+    case 'extract':
+      if (!first) throw usage('extract <rows selector> [--field <name>=<selector>[@<attr>]]... [--limit <n>]');
+      body = { action: 'extract', selector: first, fields: ((values.field as string[]) || []).map(parseFieldSpec), limit: toNumber(values.limit, 'limit') };
+      break;
+    case 'eval':
+      if (!first) throw usage('eval <javascript>');
+      body = { action: 'eval', expression: positionals.join(' ') };
+      break;
+    case 'screenshot':
+      if (!first) throw usage('screenshot <file.png> [--full]');
+      body = { action: 'screenshot', full: values.full };
+      break;
+    case 'status':
+    case 'close': {
+      const answer = await api('POST', '/page', { body: { action: sub } });
+      if (values.json) return io.out(JSON.stringify(answer, null, 2)), 0;
+      if (sub === 'close') io.out(answer.closed ? 'Browser closed.' : 'No page was open.');
+      else io.out(answer.open ? `A page is open in ${answer.browser}${answer.window ? ' (with a window)' : ' (no window)'}.` : 'No page is open.');
+      return 0;
+    }
+    default:
+      throw new CliError(`${sub ? `Unknown page command "${sub}"` : 'A page command is required'}. Run "hermes page --help".`, EXIT_USAGE);
+  }
+
+  const report: PageReport = await api('POST', '/page', {
+    body: { ...body, ...(seconds !== undefined ? { timeoutMs: Math.round(seconds * 1000) } : {}) },
+    query: { reveal: values.reveal },
+  });
+  const result = report.result || {};
+
+  if (sub === 'screenshot') {
+    const file = path.resolve(first);
+    fs.writeFileSync(file, Buffer.from(String(result.png || ''), 'base64'));
+    delete result.png;
+    result.file = file;
+  }
+  if (values.json) return io.out(JSON.stringify(report, null, 2)), 0;
+
+  const reads = PAGE_READS.has(sub);
+  switch (sub) {
+    case 'snapshot':
+      io.out(formatSnapshot(result as any));
+      break;
+    case 'text':
+    case 'html':
+      io.raw(String(result.text ?? ''));
+      io.raw('\n');
+      break;
+    case 'lists':
+      io.out(formatLists(result.blocks || []));
+      break;
+    case 'extract':
+      io.out(JSON.stringify(result.rows || [], null, 2));
+      io.err(`${pluralize((result.rows || []).length, 'row')}${result.count > (result.rows || []).length ? ` of ${result.count}` : ''}.`);
+      break;
+    case 'eval':
+      io.out(typeof result.value === 'string' ? result.value : JSON.stringify(result.value, null, 2));
+      break;
+    case 'screenshot':
+      io.out(`Wrote ${result.file}`);
+      break;
+    case 'click':
+      io.out(`Clicked ${result.clicked}.`);
+      break;
+    case 'fill':
+    case 'type':
+      io.out(`Filled ${result.filled}.`);
+      break;
+    case 'select':
+      io.out(`Selected "${result.selected}" in ${result.in}.`);
+      break;
+    case 'press':
+      io.out(`Pressed ${result.pressed}.`);
+      break;
+    case 'scroll':
+      io.out(`Scrolled to ${result.scrollY} of ${Math.max(0, (result.pageHeight || 0) - (result.viewportHeight || 0))}.`);
+      break;
+    case 'wait':
+      if (result.found) io.out(`Found ${result.found}.`);
+      break;
+    default:
+      break;
+  }
+  // A read causes no request, as a rule: say so only when it did (an eval that fetches).
+  if (!reads) io.out(formatPageReport(report));
+  else if (report.requests.length || report.dialogs.length) io.err(formatPageReport(report));
+  const hidden = hiddenSecretsNote(report.secretsHidden, '--reveal shows the values, "hermes page fill" accepts the placeholders');
+  if (hidden) io.err(hidden);
+  return 0;
+};
+
 export const run = async (argv: string[], api: ApiCall = callControlApi, io: Io = defaultIo): Promise<number> => {
   const [command, ...args] = argv;
   if (!command || command === 'help' || command === '--help' || command === '-h') {
@@ -666,7 +1107,8 @@ export const run = async (argv: string[], api: ApiCall = callControlApi, io: Io 
     return command ? 0 : EXIT_USAGE;
   }
   if (command !== 'run' && args.some((arg) => arg === '--help' || arg === '-h')) {
-    io.out(command === 'rules' || command === 'rule' ? RULES_HELP : HELP);
+    const help: Record<string, string> = { rules: RULES_HELP, rule: RULES_HELP, page: PAGE_HELP, probe: PROBE_HELP, surface: PROBE_HELP, scope: PROBE_HELP };
+    io.out(help[command] || HELP);
     return 0;
   }
   const json = (data: unknown) => io.out(JSON.stringify(data, null, 2));
@@ -734,6 +1176,94 @@ export const run = async (argv: string[], api: ApiCall = callControlApi, io: Io 
       if (!browsers.length) io.out('No supported browser found.');
       browsers.forEach((browser: { id: string; name: string }) => io.out(`${browser.id}  ${browser.name}`));
       return 0;
+    }
+    case 'page':
+      return pageCommand(api, io, args);
+    case 'surface': {
+      const { values, positionals } = parseCommandArgs(args, { ...FILTER_OPTIONS, all: { type: 'boolean' } });
+      const data = await api('GET', '/surface', {
+        query: { filter: buildFilter(values, positionals), since: values.since, static: !values['no-static'] && values.all, reveal: values.reveal },
+      });
+      if (values.json) return json(data), 0;
+      if (data.endpoints.length) io.out(formatSurface(data.endpoints, values.all));
+      io.err(
+        data.endpoints.length
+          ? `${pluralize(data.endpoints.length, 'endpoint')} in ${pluralize(data.scanned, 'request')}. "hermes probe <id>" tests the inputs of one.`
+          : `No endpoint in ${pluralize(data.scanned, 'request')}.`,
+      );
+      note(data.secretsHidden, '--reveal shows the values');
+      return 0;
+    }
+    case 'scope': {
+      const { values, positionals } = parseCommandArgs(args, { json: { type: 'boolean' } });
+      const [action, host] = positionals;
+      let data;
+      if (!action || action === 'list') data = await api('GET', '/scope');
+      else if (action === 'add' && host) data = await api('POST', '/scope', { body: { host } });
+      else if ((action === 'rm' || action === 'remove') && host) data = await api('DELETE', `/scope/${encodeURIComponent(host)}`);
+      else throw new CliError('Usage: hermes scope [add|rm <host>]', EXIT_USAGE);
+      if (values.json) return json(data), 0;
+      if (data.added) io.out(`${data.added} can now be probed.`);
+      if (data.removed) io.out(`${data.removed} is no longer in scope.`);
+      if (!data.added && !data.removed) {
+        if (data.scope.length) data.scope.forEach((line: string) => io.out(line));
+        else io.out('No host is in scope: "hermes probe" only accepts this computer. Add one with "hermes scope add <host>".');
+      }
+      return 0;
+    }
+    case 'probe': {
+      const { values, positionals } = parseCommandArgs(args, {
+        json: { type: 'boolean' },
+        reveal: { type: 'boolean' },
+        param: { type: 'string', multiple: true },
+        checks: { type: 'string' },
+        'max-requests': { type: 'string' },
+      });
+      if (!positionals[0]) throw new CliError('Usage: hermes probe <id> [--param <name>]... [--checks <list>] [--max-requests <n>]', EXIT_USAGE);
+      const report: ProbeReportView = await api('POST', `/entries/${encodeURIComponent(positionals[0])}/probe`, {
+        body: {
+          params: values.param,
+          checks: values.checks ? String(values.checks).split(',').map((check) => check.trim()).filter(Boolean) : undefined,
+          maxRequests: toNumber(values['max-requests'], 'max-requests'),
+        },
+        query: { reveal: values.reveal },
+      });
+      if (values.json) return json(report), 0;
+      io.out(formatProbeReport(report));
+      note(report.secretsHidden, '--reveal shows the values');
+      return 0;
+    }
+    case 'find':
+    case 'search': {
+      const { values, positionals } = parseCommandArgs(args, { ...FILTER_OPTIONS, limit: { type: 'string', short: 'n' } });
+      const [text, ...terms] = positionals;
+      if (!text) throw new CliError('Usage: hermes find <text> [filter]', EXIT_USAGE);
+      const data = await api('GET', '/find', {
+        query: {
+          text,
+          filter: buildFilter(values, terms),
+          since: values.since,
+          noStatic: values['no-static'],
+          limit: toNumber(values.limit, 'limit'),
+          reveal: values.reveal,
+        },
+      });
+      if (values.json) return json(data), 0;
+      for (const match of data.matches) {
+        io.out(formatSummaryLine(match));
+        const where = match.paths.length
+          ? `${match.paths.join(', ')}${match.morePaths ? ` (+${match.morePaths} more)` : ''}`
+          : match.snippet;
+        io.out(`    ${match.where}: ${where}`);
+      }
+      io.err(
+        data.matches.length
+          ? `${pluralize(data.matches.length, 'place')}${data.more ? ` (${data.more} more not listed: narrow the filter or raise --limit)` : ''} in ${pluralize(data.scanned, 'request')}. ` +
+              '"hermes request <id> --response-body" prints the whole body.'
+          : `"${text}" is in none of the ${pluralize(data.scanned, 'request')} read. Text drawn by a script, or split across elements, is not in any response as shown.`,
+      );
+      note(data.secretsHidden);
+      return data.matches.length ? 0 : EXIT_ERROR;
     }
     case 'requests':
     case 'ls': {

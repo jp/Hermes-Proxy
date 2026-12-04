@@ -230,7 +230,75 @@ hermes export session.har status:>=400
 hermes stop
 ```
 
-Filters use the same [syntax](#filter-syntax) as the app, as plain arguments. `hermes --help` lists every command and `hermes rules --help` the rule options. Exit codes: `0` ok, `1` error, `2` usage, `3` Hermes Proxy is not running, `4` wait blocked by a TLS refusal, `124` wait timed out. `hermes run` exits with the command's own code.
+Filters use the same [syntax](#filter-syntax) as the app, as plain arguments. `hermes --help` lists every command, `hermes rules --help` the rule options and `hermes page --help` the browser commands. Exit codes: `0` ok, `1` error, `2` usage, `3` Hermes Proxy is not running, `4` wait blocked by a TLS refusal, `124` wait timed out. `hermes run` exits with the command's own code.
+
+#### Drive a browser
+
+`hermes page` drives a Chromium-family browser (Chrome, Chromium, Edge, Brave…) through the proxy: no window, its own profile, and no debugging port (Hermes talks to it over a private pipe). Each command waits for the page to finish reacting, then lists the requests the action caused, with the ids that `hermes request` and `hermes replay` take.
+
+```bash
+hermes page open https://shop.example/products
+# page: Products - https://shop.example/products
+# requests (2, 14 static not listed):
+#   9704c388 200 GET  https://shop.example/products  [document, text/html, 14.4kB]
+#   c149ed48 200 POST https://shop.example/graphql   [fetch, application/json, 2.5kB]
+
+hermes page snapshot                  # headings, links, buttons and fields, one a line, with refs
+# [e12] input text "Search" name=q
+# [e13] button "Search"
+hermes page fill e12 "desk lamp" --enter
+hermes page click "text=Next"         # a ref, text=…, or a CSS selector
+```
+
+For scraping, the page is usually the wrong place to read the data: the request that carries it is. `hermes find` goes from a value on the screen to that request.
+
+```bash
+hermes find "12.99"
+# c149ed48 11:35:47 200 POST https://shop.example/graphql  [application/json, 2.5kB, 272ms]
+#     response: $.data.products[3].price
+hermes request c149ed48 --response-body | jq '.data.products[] | {name, price}'
+hermes replay c149ed48 --body-file page2.json --json      # the next page, without the browser
+```
+
+When the data is only in the HTML, `hermes page lists` proposes the repeated blocks and their parts, and `hermes page extract` returns them as JSON:
+
+```bash
+hermes page lists
+# '#results > li.item'  24 rows, the first: "Desk lamp 12.99 View"
+#     'f1=h3'  "Desk lamp"
+#     'f2=span.price'  "12.99"
+#     'f3=a@href'  "https://shop.example/p/1"
+hermes page extract '#results > li.item' --field name=h3 --field price=span.price --field link=a@href
+```
+
+Also: `text`, `html`, `eval`, `screenshot`, `select`, `press`, `scroll`, `back`, `reload`, `wait`. `hermes page open <url> --show` opens the browser with a window, to watch it or to log in by hand; the profile keeps the session. `alert()` and `confirm()` boxes are accepted and reported, which is also how a reflected XSS shows itself. `hermes page --help` has the details and the limits (one page, no iframe content).
+
+#### Map the attack surface, then probe it
+
+`hermes surface` folds the capture into one line per endpoint, with the inputs each one takes (object ids in the path, query, form, JSON, GraphQL arguments), whether a value came back in the response, and what the passive checks already found. Endpoints with nothing to say are counted, not listed.
+
+```bash
+hermes surface host:shop.example
+# shop.example  (17 endpoints)
+#   008d712d GET  /post/{id}  3 requests, 200/404, text/html, auth  [info: idor-candidate]
+#       path: {id}=1 (number, 3 values)
+#   fe308598 POST /search  2 requests, 200, text/html, auth
+#       form: query=lamp (text, reflected)
+#   10 more with no input and no finding: GET /, GET /about, GET /blog, …
+```
+
+`hermes probe <id>` then sends that request again with a few payloads per input and reports only the inputs whose answer shows something: a database error from a quote, a true and a false condition that answer differently, markup reflected unescaped, `/etc/passwd` returned, a redirect to a given address, an evaluated expression, a shell command or a template expression run. About 15 requests per input, and a few lines back.
+
+```bash
+hermes scope add shop.example          # probes send attack payloads: only to hosts you may test
+hermes probe 008d712d
+# Probed GET https://shop.example/post/1: 1 input, 11 requests. As captured it answers 200, 7.7kB.
+# [confirmed] path {id}: SQL error caused by a quote  (sql-error, request a4c5a9d8)
+#     sent: 1'
+#     sqlite3.OperationalError: unrecognized token: "'"
+```
+
+A host must be in scope before it can be probed (`hermes scope`); this computer always is. The payloads read and compute, none writes or deletes, and every request a probe sends is captured like any other. Not covered: what only shows by a delay or on another channel (blind injection, SSRF), stored payloads, access control. `hermes probe --help` has the list.
 
 #### When nothing shows up
 
@@ -296,6 +364,8 @@ Pushing a git tag builds macOS, Windows and Linux binaries in GitHub Actions.
 electron/
   preload.js          IPC bridge exposed to the renderer as window.electronAPI
   src/main/           Main process: proxy (mockttp), CA, rules, HAR, replay, menus, control API
+                      driver.ts, cdp.ts, page-script.ts: the browser behind `hermes page`
+                      surface.ts, probe.ts, scope.ts: `hermes surface`, `probe` and `scope`
   src/cli.ts          The `hermes` command-line client (talks to the control API)
 bin/hermes.js         Launcher for the CLI
 src/

@@ -85,6 +85,9 @@ export const repeatEntryRequest = (entry: ProxyEntry, overrides: RepeatRequestOv
         resolve(replayed);
       });
     });
+    if (overrides.timeoutMs) {
+      req.setTimeout(overrides.timeoutMs, () => req.destroy(Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' })));
+    }
     req.on('finish', () => {
       requestEndAt = Date.now();
     });

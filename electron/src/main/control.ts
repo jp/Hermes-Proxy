@@ -32,10 +32,15 @@ import {
   deleteEntries,
   entryEvents,
 } from './broadcast';
-import { getInstalledBrowsers, launchInstalledBrowser } from './browser-launcher';
+import { closePageDriver, getInstalledBrowsers, getPageDriver, launchInstalledBrowser, openPageDriver } from './browser-launcher';
+import { DriverError, type ActionReport, type PageAction, type PageRequest } from './driver';
+import { PROBE_CHECKS, runProbe, type ProbeCheck } from './probe';
+import { isInScope, loadScope, normalizeScopeHost, saveScope } from './scope';
+import { findText } from './search';
+import { buildSurface } from './surface';
 import { buildCurlCommand } from './commands';
 import { getControlDir, getControlSocketPath } from './control-path';
-import { buildHarEntry } from './entries';
+import { buildEntryUrl, buildHarEntry } from './entries';
 import { buildHarLog, importHarFromFile } from './har';
 import { getHeaderValue } from './http';
 import { repeatEntryRequest } from './replay';
@@ -210,6 +215,195 @@ const bodyEncoder = (contentType: string) => {
   if (type.includes('json')) return (value: string) => JSON.stringify(value).slice(1, -1);
   if (type.includes('x-www-form-urlencoded')) return encodeURIComponent;
   return undefined;
+};
+
+/** Resource types that are the page's furniture, not its data. */
+const STATIC_RESOURCES = new Set(['Image', 'Stylesheet', 'Font', 'Script', 'Media', 'Manifest', 'Other', 'Ping', 'Prefetch']);
+
+const withoutFragment = (url: string) => {
+  const at = url.indexOf('#');
+  return at < 0 ? url : url.slice(0, at);
+};
+
+/**
+ * Ties the requests the browser reports to the exchanges the proxy captured, so that each can be
+ * read in full or replayed by id. A request with no id never reached the proxy (the browser had
+ * the answer in its cache).
+ */
+const linkPageRequests = (requests: PageRequest[], redactor: Redactor | null) => {
+  const earliest = requests.reduce((min, request) => Math.min(min, request.startedAt), Date.now()) - 2000;
+  const byKey = new Map<string, ProxyEntry[]>();
+  // Stored newest first: stop at what is older than the action.
+  for (const entry of getEntries()) {
+    if (entryTimeOf(entry) < earliest) break;
+    const key = `${entry.method} ${withoutFragment(buildEntryUrl(entry))}`;
+    const list = byKey.get(key);
+    if (list) list.push(entry);
+    else byKey.set(key, [entry]);
+  }
+  let staticCount = 0;
+  const listed: Array<Record<string, unknown>> = [];
+  for (const request of requests) {
+    // The oldest captured exchange not yet given to an earlier request for the same address.
+    const entry = byKey.get(`${request.method} ${withoutFragment(request.url)}`)?.pop();
+    if (STATIC_RESOURCES.has(request.type)) {
+      staticCount += 1;
+      continue;
+    }
+    const summary = entry ? showSummary(summarizeEntry(entry), redactor) : null;
+    listed.push({
+      ...(summary ? { id: summary.id } : {}),
+      resource: request.type,
+      method: request.method,
+      url: summary ? summary.url : redactor ? redactor.url(request.url) : request.url,
+      status: summary?.status ?? request.status,
+      ...(summary ? { type: summary.type, responseSize: summary.responseSize, ...(summary.severity ? { severity: summary.severity } : {}) } : {}),
+      ...(request.failed ? { failed: request.failed } : {}),
+    });
+  }
+  return { requests: listed, staticRequests: staticCount };
+};
+
+/** The same value with every string in it made safe to show. */
+const showValue = (value: unknown, redactor: Redactor): unknown => {
+  if (typeof value === 'string') return redactor.text(value);
+  if (Array.isArray(value)) return value.map((item) => showValue(item, redactor));
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, showValue(item, redactor)]));
+  }
+  return value;
+};
+
+const showReport = (report: ActionReport, query: Query) => {
+  const redactor = redactorFor(query);
+  const { png, ...result } = report.result as { png?: string };
+  const shown = redactor ? (showValue(result, redactor) as Record<string, unknown>) : result;
+  const page = redactor ? { url: redactor.url(report.page.url), title: redactor.text(report.page.title) } : report.page;
+  return withHiddenCount(
+    {
+      page,
+      result: png ? { ...shown, png } : shown,
+      ...linkPageRequests(report.requests, redactor),
+      dialogs: redactor ? report.dialogs.map((dialog) => ({ ...dialog, message: redactor.text(dialog.message) })) : report.dialogs,
+      stillLoading: report.stillLoading,
+    },
+    redactor?.values.size ?? 0,
+  );
+};
+
+const runPageAction = async (body: any, query: Query) => {
+  const action: PageAction = { ...body, action: String(body?.action || '') };
+  if (action.action === 'close') return { closed: closePageDriver() };
+  if (action.action === 'status') {
+    const driver = getPageDriver();
+    return driver ? { open: true, browser: driver.info.browserName, window: driver.info.show } : { open: false };
+  }
+  // A caller that only ever saw placeholders can still type a password or open an address with a token.
+  if (typeof action.text === 'string') action.text = resolveSecrets(action.text);
+  if (typeof action.url === 'string') action.url = resolveSecrets(action.url, encodeURIComponent);
+  try {
+    let driver = getPageDriver();
+    if (!driver) {
+      if (action.action !== 'goto') throw new AgentError(409, 'No page is open. Open one with "hermes page open <url>".');
+      driver = await openPageDriver({ browserId: body?.browser ? String(body.browser) : undefined, show: Boolean(body?.show) });
+    }
+    return showReport(await driver.perform(action), query);
+  } catch (err) {
+    if (err instanceof DriverError) throw new AgentError(400, err.message);
+    if (err instanceof AgentError) throw err;
+    throw new AgentError(502, `The browser did not do it: ${(err as Error)?.message || err}`);
+  }
+};
+
+const getScopePath = () => path.join(app.getPath('userData'), 'scope.json');
+
+/** Exchanges made by probes: real traffic, kept in the capture, but not what the site's own pages send. */
+const probeEntryIds = new Set<string>();
+let probeRunning = false;
+const PROBE_REQUEST_TIMEOUT_MS = 20_000;
+const MAX_PROBE_REQUESTS = 2000;
+
+const showSurface = (query: Query) => {
+  const entries = selectEntries(getEntries(), queryOf(query)).filter((entry) => !probeEntryIds.has(entry.id));
+  const endpoints = buildSurface(entries, { includeStatic: query.get('static') === '1' });
+  const redactor = redactorFor(query);
+  if (!redactor) return { scanned: entries.length, endpoints };
+  // A value is hidden for what its field is called (password=…) as much as for what it looks like.
+  const hide = (name: string, value: string) => {
+    const shown = redactor.query(`${encodeURIComponent(name.replace(/^.*[.\]]/, '') || name)}=${encodeURIComponent(value)}`);
+    const at = shown.indexOf('=');
+    try {
+      return decodeURIComponent(shown.slice(at + 1));
+    } catch {
+      return shown.slice(at + 1);
+    }
+  };
+  return withHiddenCount(
+    {
+      scanned: entries.length,
+      endpoints: endpoints.map((endpoint) => ({
+        ...endpoint,
+        path: redactor.text(endpoint.path),
+        params: endpoint.params.map((param) => ({ ...param, example: hide(param.name, param.example) })),
+      })),
+    },
+    redactor.values.size,
+  );
+};
+
+const probeEntry = async (entry: ProxyEntry, body: any, query: Query, res: http.ServerResponse) => {
+  if (!isHttpExchange(entry)) throw new AgentError(400, 'Only an HTTP request can be probed.');
+  const host = (entry.host || '').toLowerCase();
+  if (!isInScope(host, loadScope(getScopePath()))) {
+    throw new AgentError(
+      403,
+      `${host} is not in scope. A probe sends attack payloads: add the host only if you are allowed to test it, with "hermes scope add ${host}".`,
+    );
+  }
+  const checks = (Array.isArray(body.checks) ? body.checks : []).map((check: unknown) => String(check).toLowerCase());
+  const unknown = checks.filter((check: string) => !(PROBE_CHECKS as readonly string[]).includes(check));
+  if (unknown.length) throw new AgentError(400, `Unknown check ${unknown.join(', ')}. Checks: ${PROBE_CHECKS.join(', ')}.`);
+  if (probeRunning) throw new AgentError(409, 'A probe is already running. Wait for it to end.');
+  probeRunning = true;
+  let gone = false;
+  const onClose = () => {
+    gone = true;
+  };
+  res.on('close', onClose);
+  try {
+    const maxRequests = Number(body.maxRequests) > 0 ? Number(body.maxRequests) : 0;
+    const report = await runProbe(
+      entry,
+      async (overrides) => {
+        try {
+          const answer = await repeatEntryRequest(entry, { ...overrides, timeoutMs: PROBE_REQUEST_TIMEOUT_MS });
+          probeEntryIds.add(answer.id);
+          return answer;
+        } catch {
+          return null;
+        }
+      },
+      {
+        params: Array.isArray(body.params) ? body.params.map(String) : undefined,
+        checks: checks as ProbeCheck[],
+        maxRequests: maxRequests > MAX_PROBE_REQUESTS ? MAX_PROBE_REQUESTS : maxRequests,
+        shouldStop: () => gone,
+      },
+    );
+    const redactor = redactorFor(query);
+    if (!redactor) return report;
+    return withHiddenCount(
+      {
+        ...report,
+        target: { ...report.target, url: redactor.url(report.target.url) },
+        anomalies: report.anomalies.map((anomaly) => ({ ...anomaly, payload: redactor.text(anomaly.payload), evidence: redactor.text(anomaly.evidence) })),
+      },
+      redactor.values.size,
+    );
+  } finally {
+    probeRunning = false;
+    res.off('close', onClose);
+  }
 };
 
 const getStatus = (query: Query) => {
@@ -568,6 +762,55 @@ const route = async (req: http.IncomingMessage, res: http.ServerResponse): Promi
     const result = await launchInstalledBrowser(String(body.id || ''));
     if (!result.ok) throw new AgentError(400, result.error || 'Could not open the browser.');
     return { ok: true };
+  }
+
+  if (is('GET', 'surface')) return showSurface(query);
+
+  if (is('POST', 'entries', ':id', 'probe')) {
+    return probeEntry(resolveEntry(getEntries(), segments[1]), await readJsonBody(req), query, res);
+  }
+
+  if (is('GET', 'scope')) return { scope: loadScope(getScopePath()) };
+
+  if (is('POST', 'scope')) {
+    const host = normalizeScopeHost(String((await readJsonBody(req)).host || ''));
+    if (!host) throw new AgentError(400, 'A host is required: example.com, example.com:8443 or *.example.com.');
+    const scope = loadScope(getScopePath());
+    if (!scope.includes(host)) saveScope(getScopePath(), [...scope, host]);
+    return { scope: loadScope(getScopePath()), added: host };
+  }
+
+  if (is('DELETE', 'scope', ':host')) {
+    const host = normalizeScopeHost(segments[1]);
+    const scope = loadScope(getScopePath());
+    if (!host || !scope.includes(host)) throw new AgentError(404, `"${segments[1]}" is not in scope.`);
+    saveScope(getScopePath(), scope.filter((line) => line !== host));
+    return { scope: loadScope(getScopePath()), removed: host };
+  }
+
+  if (is('POST', 'page')) return runPageAction(await readJsonBody(req), query);
+
+  if (is('GET', 'find')) {
+    const text = query.get('text') || '';
+    if (!text.trim()) throw new AgentError(400, 'Some text to look for is required.');
+    const entries = selectEntries(getEntries(), queryOf(query));
+    // Read as captured: a value hidden behind a placeholder could not be found otherwise.
+    const { matches, more } = findText(entries, text, intParam(query, 'limit', 20) || 20);
+    const redactor = redactorFor(query);
+    return withHiddenCount(
+      {
+        scanned: entries.length,
+        more,
+        matches: matches.map((match) => ({
+          ...showSummary(summarizeEntry(match.entry), redactor),
+          where: match.where,
+          paths: match.paths,
+          morePaths: match.morePaths,
+          snippet: redactor ? redactor.text(match.snippet) : match.snippet,
+        })),
+      },
+      redactor?.values.size ?? 0,
+    );
   }
 
   if (is('POST', 'quit')) {

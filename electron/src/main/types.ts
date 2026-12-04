@@ -132,6 +132,8 @@ export interface RepeatRequestOverrides {
   headers?: Array<{ name: string; value: string }>;
   method?: string;
   body?: string;
+  /** Give up when no answer has come after this long. */
+  timeoutMs?: number;
 }
 
 export interface ProxySettings {
