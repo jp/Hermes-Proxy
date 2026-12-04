@@ -1162,6 +1162,7 @@ function InterceptView({
             <input
               ref={filterInputRef}
               className="filter-input"
+              data-find-target
               value={filterText}
               onChange={(e) => onFilterTextChange(e.target.value)}
               onKeyDown={(event) => {

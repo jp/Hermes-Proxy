@@ -173,7 +173,18 @@ Example: `method:POST status:>=400 -host:telemetry` shows failed writes, ignorin
 | <kbd>⌘/Ctrl</kbd>+<kbd>A</kbd> | Select all visible requests |
 | <kbd>Delete</kbd> / <kbd>Backspace</kbd> | Delete selected requests |
 | <kbd>Esc</kbd> | Clear the selection (or the filter, when it is focused) |
-| <kbd>⌘/Ctrl</kbd>+<kbd>F</kbd> | Focus the filter |
+| <kbd>⌘/Ctrl</kbd>+<kbd>F</kbd> | Focus the filter (on the Findings tab, its search field) |
+| <kbd>⌘/Ctrl</kbd>+<kbd>1</kbd> … <kbd>4</kbd> | Intercept / Findings / Setup / Rules |
+| <kbd>⌘/Ctrl</kbd>+<kbd>Enter</kbd> | Replay the selected request (in a request editor: send the edited request) |
+| <kbd>Shift</kbd>+<kbd>⌘/Ctrl</kbd>+<kbd>Enter</kbd> | Edit and replay in a new window |
+| <kbd>Shift</kbd>+<kbd>⌘/Ctrl</kbd>+<kbd>C</kbd> / <kbd>Alt</kbd>+<kbd>⌘/Ctrl</kbd>+<kbd>C</kbd> | Copy the URL / copy as cURL |
+| <kbd>⌘/Ctrl</kbd>+<kbd>E</kbd> | Pause / resume capture |
+| <kbd>⌘/Ctrl</kbd>+<kbd>K</kbd> | Clear traffic |
+| <kbd>⌘/Ctrl</kbd>+<kbd>O</kbd> / <kbd>⌘/Ctrl</kbd>+<kbd>S</kbd> / <kbd>Shift</kbd>+<kbd>⌘/Ctrl</kbd>+<kbd>S</kbd> | Import a HAR file / export all traffic as HAR / export the selection |
+| <kbd>⌘/Ctrl</kbd>+<kbd>N</kbd> | New rule |
+| <kbd>⌘/Ctrl</kbd>+<kbd>,</kbd> | Settings (the Setup tab) |
+
+The same actions are in the application menu (File, Edit, View, Capture, Request), which also opens a browser through Hermes and copies a request as `fetch` or PowerShell. Request items are greyed out when nothing they apply to is selected.
 
 ## Rules
 

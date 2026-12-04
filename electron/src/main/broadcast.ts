@@ -3,7 +3,10 @@ import { BrowserWindow } from 'electron';
 import type { ProxyEntry, Rule } from './types';
 import { addEntry, getCaCertPath, getProxyHost, getProxyPort, hasEntry, isCapturePaused, removeEntries } from './state';
 
-/** Emits 'entry' whenever an entry is recorded or updated (used by the control API to wait for traffic). */
+/**
+ * Emits 'entry' whenever an entry is recorded or updated (used by the control API to wait for
+ * traffic), and 'capture-paused' when capture is paused or resumed (the menu follows it).
+ */
 export const entryEvents = new EventEmitter();
 entryEvents.setMaxListeners(0);
 
@@ -66,6 +69,7 @@ export const broadcastEntriesRemoved = (entryIds: string[]) => {
 };
 
 export const broadcastCapturePaused = (paused: boolean) => {
+  entryEvents.emit('capture-paused', paused);
   BrowserWindow.getAllWindows().forEach((win) => {
     win.webContents.send('proxy-capture-paused', paused);
   });

@@ -37,7 +37,7 @@ export const launchInstalledBrowser = async (browserId: string) => {
   }
 };
 
-const launchAndReport = async (browserId: string) => {
+export const launchAndReport = async (browserId: string) => {
   const result = await launchInstalledBrowser(browserId);
   if (!result.ok) dialog.showErrorBox('Could not open browser', result.error || 'Unknown error');
 };

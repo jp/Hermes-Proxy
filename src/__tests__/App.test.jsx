@@ -1,8 +1,9 @@
 import React from 'react';
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../App';
+import RequestEditorWindow from '../features/traffic/RequestEditorWindow';
 
 const buildElectronApi = (overrides = {}) => ({
   getHistory: () => Promise.resolve([]),
@@ -638,5 +639,175 @@ describe('App findings', () => {
     await waitFor(() =>
       expect(document.querySelector('tbody tr[data-entry-id="vuln-1"]')).toHaveAttribute('aria-selected', 'true'),
     );
+  });
+});
+
+describe('App and the application menu', () => {
+  const entry = {
+    id: 'entry-menu',
+    method: 'POST',
+    status: 201,
+    protocol: 'https:',
+    host: 'api.example.com',
+    path: '/orders',
+    query: '',
+    requestHeaders: { accept: 'application/json' },
+    responseHeaders: {},
+    requestBody: '',
+    responseBody: '',
+  };
+  let runMenuCommand;
+  let reportMenuState;
+  let api;
+
+  beforeEach(() => {
+    window.localStorage.clear();
+    reportMenuState = vi.fn();
+    api = buildElectronApi({
+      getHistory: () => Promise.resolve([entry]),
+      repeatRequest: vi.fn(),
+      exportAllHar: vi.fn(),
+      importHar: vi.fn(),
+      clearTraffic: vi.fn(),
+      saveRules: vi.fn(),
+      loadRules: vi.fn(),
+      exportCaCertificate: vi.fn(),
+      reportMenuState,
+      onMenuCommand: (callback) => {
+        runMenuCommand = (command) => act(() => callback(command));
+        return () => {};
+      },
+    });
+    window.electronAPI = api;
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  const lastReport = () => reportMenuState.mock.calls.at(-1)[0];
+
+  it('tells the menu which tab is in view and what is selected', async () => {
+    render(<App />);
+    await screen.findByText('/orders');
+    await waitFor(() =>
+      expect(lastReport()).toEqual({
+        activeTab: 'intercept',
+        hideAssets: false,
+        selectedId: 'entry-menu',
+        selectedIds: ['entry-menu'],
+      }),
+    );
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: /^rules$/i }));
+    expect(lastReport().activeTab).toBe('rules');
+  });
+
+  it('switches tabs on menu commands', async () => {
+    render(<App />);
+    await screen.findByText('/orders');
+    runMenuCommand('tab:findings');
+    expect(screen.getByLabelText(/search findings/i)).toBeInTheDocument();
+    expect(lastReport().activeTab).toBe('findings');
+    runMenuCommand('tab:setup');
+    expect(lastReport().activeTab).toBe('setup');
+    runMenuCommand('tab:intercept');
+    expect(screen.getByText('/orders')).toBeInTheDocument();
+  });
+
+  it('puts the caret in the search field of the view in front on Find', async () => {
+    render(<App />);
+    await screen.findByText('/orders');
+    runMenuCommand('find');
+    expect(screen.getByPlaceholderText(/filter/i)).toHaveFocus();
+
+    runMenuCommand('tab:findings');
+    runMenuCommand('find');
+    expect(screen.getByLabelText(/search findings/i)).toHaveFocus();
+
+    // Rules has nothing to search: Find goes back to the traffic filter.
+    runMenuCommand('tab:rules');
+    runMenuCommand('find');
+    expect(lastReport().activeTab).toBe('intercept');
+    expect(screen.getByPlaceholderText(/filter/i)).toHaveFocus();
+  });
+
+  it('toggles Hide Assets and reports it back', async () => {
+    render(<App />);
+    await screen.findByText('/orders');
+    runMenuCommand('toggle-hide-assets');
+    expect(screen.getByRole('button', { name: /hide assets/i })).toHaveAttribute('aria-pressed', 'true');
+    expect(lastReport().hideAssets).toBe(true);
+    runMenuCommand('toggle-hide-assets');
+    expect(lastReport().hideAssets).toBe(false);
+  });
+
+  it('replays the selected request, with its edited URL', async () => {
+    render(<App />);
+    await screen.findByText('/orders');
+    runMenuCommand('replay');
+    await waitFor(() =>
+      expect(api.repeatRequest).toHaveBeenCalledWith(
+        expect.objectContaining({ entryId: 'entry-menu', url: 'https://api.example.com/orders' }),
+      ),
+    );
+  });
+
+  it('runs the file commands through the same code as the toolbar', async () => {
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    render(<App />);
+    await screen.findByText('/orders');
+    runMenuCommand('export-all-har');
+    runMenuCommand('import-har');
+    runMenuCommand('save-rules');
+    runMenuCommand('load-rules');
+    runMenuCommand('export-ca');
+    for (const name of ['exportAllHar', 'importHar', 'saveRules', 'loadRules', 'exportCaCertificate']) {
+      expect(api[name]).toHaveBeenCalledTimes(1);
+    }
+
+    // Clearing still asks first.
+    runMenuCommand('clear-traffic');
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(api.clearTraffic).not.toHaveBeenCalled();
+    confirm.mockReturnValue(true);
+    runMenuCommand('clear-traffic');
+    await waitFor(() => expect(api.clearTraffic).toHaveBeenCalledTimes(1));
+  });
+
+  it('adds a rule and shows it on New Rule', async () => {
+    render(<App />);
+    await screen.findByText('/orders');
+    runMenuCommand('new-rule');
+    expect(screen.getByDisplayValue('New rule')).toBeInTheDocument();
+    expect(lastReport().activeTab).toBe('rules');
+  });
+
+  it('ignores commands it does not know', async () => {
+    render(<App />);
+    await screen.findByText('/orders');
+    expect(() => runMenuCommand('no-such-command')).not.toThrow();
+  });
+
+  it('sends the edited request from a request editor on Replay', async () => {
+    const close = vi.spyOn(window, 'close').mockImplementation(() => {});
+    window.history.replaceState({}, '', '/?mode=request-editor&entryId=entry-menu');
+    try {
+      render(<RequestEditorWindow />);
+      await screen.findByDisplayValue('https://api.example.com/orders');
+      runMenuCommand('tab:findings');
+      expect(api.repeatRequest).not.toHaveBeenCalled();
+      runMenuCommand('replay');
+      await waitFor(() =>
+        expect(api.repeatRequest).toHaveBeenCalledWith(
+          expect.objectContaining({ entryId: 'entry-menu', url: 'https://api.example.com/orders', method: 'POST' }),
+        ),
+      );
+      await waitFor(() => expect(close).toHaveBeenCalled());
+    } finally {
+      window.history.replaceState({}, '', '/');
+    }
   });
 });

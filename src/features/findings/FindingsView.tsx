@@ -170,6 +170,7 @@ function FindingsView({ issues, reviewedKeys, onToggleReviewed, onInspectEntry, 
           </div>
           <input
             className="filter-input findings-search"
+            data-find-target
             type="search"
             placeholder="Search findings, hosts, cookies, parameters…"
             aria-label="Search findings"

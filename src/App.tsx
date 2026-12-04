@@ -1,4 +1,5 @@
 import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, useLayoutEffect } from 'react';
+import { flushSync } from 'react-dom';
 import Prism from 'prismjs';
 import 'prismjs/components/prism-json';
 import 'prismjs/components/prism-markup';
@@ -227,6 +228,13 @@ function App() {
     if (!el) return;
     el.scrollTop = el.scrollHeight;
   }, [entries, autoScroll, sort, activeTab]);
+
+  // The application menu: it sends commands here, and follows the tab and selection reported to it.
+  const menuCommandsRef = useRef<Record<string, () => void>>({});
+  useEffect(() => window.electronAPI?.onMenuCommand?.((command) => menuCommandsRef.current[command]?.()), []);
+  useEffect(() => {
+    window.electronAPI?.reportMenuState?.({ activeTab, hideAssets: hideStatic, selectedId, selectedIds });
+  }, [activeTab, hideStatic, selectedId, selectedIds]);
 
   useEffect(() => {
     savePreference('splitPercent', splitPercent);
@@ -902,6 +910,39 @@ function App() {
     ];
   }, [selected, performanceData]);
   const webSocketMessages = useMemo(() => selected?.webSocketMessages ?? [], [selected]);
+
+  /** Puts the caret in the search field of the view in front. False when that view has none. */
+  const focusFindField = () => {
+    const field = document.querySelector<HTMLInputElement>('[data-find-target]');
+    field?.focus();
+    field?.select();
+    return Boolean(field);
+  };
+  // Assigned on every render, so that a menu command runs against the current state.
+  menuCommandsRef.current = {
+    'tab:intercept': () => setActiveTab('intercept'),
+    'tab:findings': () => setActiveTab('findings'),
+    'tab:setup': () => setActiveTab('setup'),
+    'tab:rules': () => setActiveTab('rules'),
+    find: () => {
+      if (focusFindField()) return;
+      // Setup and Rules have nothing to search: go to the traffic filter.
+      flushSync(() => setActiveTab('intercept'));
+      focusFindField();
+    },
+    'toggle-hide-assets': () => setHideStatic((current) => !current),
+    'clear-traffic': () => void handleClearTraffic(),
+    'import-har': () => void handleImportHar(),
+    'export-all-har': () => void handleExportAllHar(),
+    'new-rule': () => {
+      handleAddRule();
+      setActiveTab('rules');
+    },
+    'load-rules': () => void handleLoadRules(),
+    'save-rules': () => void handleSaveRules(),
+    'export-ca': () => window.electronAPI?.exportCaCertificate?.(),
+    replay: () => void handleRepeatRequest(),
+  };
 
   return (
     <div className="shell">

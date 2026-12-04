@@ -7,6 +7,11 @@ const getIconPath = () => path.join(app.getAppPath(), 'src/images/icon.png');
 
 const getPreloadPath = () => path.join(app.getAppPath(), 'electron', 'preload.js');
 
+let mainWindow: BrowserWindow | null = null;
+
+/** The window with the traffic list, when it is open. Request editors are separate windows. */
+export const getMainWindow = () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null);
+
 export const createMainWindow = () => {
   const win = new BrowserWindow({
     width: 1280,
@@ -27,6 +32,11 @@ export const createMainWindow = () => {
     win.loadFile(path.join(app.getAppPath(), 'dist', 'index.html'));
   }
 
+  mainWindow = win;
+  win.on('closed', () => {
+    if (mainWindow === win) mainWindow = null;
+  });
+
   if (getCaCertPath()) {
     broadcastCaReady();
   }
@@ -34,6 +44,7 @@ export const createMainWindow = () => {
     broadcastPortReady();
     broadcastEndpointReady();
   }
+  return win;
 };
 
 export const createRequestEditorWindow = (entryId: string) => {
@@ -57,4 +68,5 @@ export const createRequestEditorWindow = (entryId: string) => {
       query: { mode: 'request-editor', entryId },
     });
   }
+  return win;
 };

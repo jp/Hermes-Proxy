@@ -7,6 +7,7 @@ import { setRules, setProxySettings } from './main/state';
 import { startMitmProxy, stopMitmProxy } from './main/proxy';
 import { closeLaunchedBrowsers } from './main/browser-launcher';
 import { startControlServer, stopControlServer } from './main/control';
+import { installAppMenu } from './main/app-menu';
 
 // Started by `hermes start`: proxy and control API only, no window and no Dock icon.
 const headless = process.argv.includes('--headless') || process.env.HERMES_HEADLESS === '1';
@@ -40,6 +41,8 @@ app.whenReady().then(() => {
   if (headless) {
     app.dock?.hide();
   } else {
+    // Before the first window: on Windows and Linux a window takes the menu that exists when it opens.
+    installAppMenu();
     createMainWindow();
   }
 

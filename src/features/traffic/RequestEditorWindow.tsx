@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { resizeTextarea } from '../../utils/dom';
 import {
   buildEntryUrl,
@@ -261,6 +261,17 @@ function RequestEditorWindow() {
     });
     window.close();
   };
+
+  // Request > Replay in the application menu sends the edited request while this window is in front.
+  const sendRef = useRef(handleSendEditedRequest);
+  sendRef.current = handleSendEditedRequest;
+  useEffect(
+    () =>
+      window.electronAPI?.onMenuCommand?.((command) => {
+        if (command === 'replay') void sendRef.current();
+      }),
+    [],
+  );
 
   return (
     <div className="app single">

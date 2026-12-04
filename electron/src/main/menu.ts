@@ -4,7 +4,18 @@ import { buildCurlCommand, buildFetchCommand, buildPowerShellCommand } from './c
 import { buildEntryUrl } from './entries';
 import { exportEntryAsHar, exportSelectedEntriesAsHar } from './har';
 import { getEntryById } from './state';
+import type { ProxyEntry } from './types';
 import { isHttpExchange } from '../../../src/utils/capture';
+
+/** Asks a window to open a new rule matching this request. */
+export const addMatchingRule = (win: BrowserWindow | null | undefined, entry: ProxyEntry) => {
+  win?.webContents.send('proxy-add-rule', {
+    method: entry.method,
+    host: entry.host,
+    url: `${entry.path || ''}${entry.query || ''}`,
+    headers: entry.requestHeaders || {},
+  });
+};
 
 export const showTrafficContextMenu = (
   event: Electron.IpcMainInvokeEvent,
@@ -47,13 +58,7 @@ export const showTrafficContextMenu = (
       enabled: Boolean(entry),
       click: () => {
         if (!entry) return;
-        const win = BrowserWindow.fromWebContents(event.sender);
-        win?.webContents.send('proxy-add-rule', {
-          method: entry.method,
-          host: entry.host,
-          url: `${entry.path || ''}${entry.query || ''}`,
-          headers: entry.requestHeaders || {},
-        });
+        addMatchingRule(BrowserWindow.fromWebContents(event.sender), entry);
       },
     },
     { type: 'separator' },

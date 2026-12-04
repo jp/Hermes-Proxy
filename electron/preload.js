@@ -72,4 +72,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
     return () => ipcRenderer.removeListener('proxy-capture-paused', listener);
   },
   showTrafficContextMenu: (entryIds) => ipcRenderer.invoke('proxy:traffic-context-menu', entryIds),
+  // Application menu: commands it sends to this window, and what this window tells it (tab, selection).
+  onMenuCommand: (callback) => {
+    const listener = (_event, command) => callback(command);
+    ipcRenderer.on('menu-command', listener);
+    return () => ipcRenderer.removeListener('menu-command', listener);
+  },
+  reportMenuState: (state) => ipcRenderer.send('proxy:menu-state', state),
 });

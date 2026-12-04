@@ -27,6 +27,14 @@ type RepeatRequestPayload = {
   body?: string;
 };
 
+/** What the main window tells the application menu, so it can tick and grey out its items. */
+type MenuStateReport = {
+  activeTab: string;
+  hideAssets: boolean;
+  selectedId: string | null;
+  selectedIds: string[];
+};
+
 interface ElectronApi {
   getHistory?: () => Promise<ProxyEntry[]>;
   getCaCertificate?: () => Promise<{ caCertPath?: string }>;
@@ -64,6 +72,8 @@ interface ElectronApi {
   showTrafficContextMenu?: (entryIds: string[] | string) => void;
   exportCaCertificate?: () => void;
   saveResponseBody?: (payload: SaveBodyPayload) => void;
+  onMenuCommand?: (cb: (command: string) => void) => () => void;
+  reportMenuState?: (state: MenuStateReport) => void;
 }
 
 declare global {
