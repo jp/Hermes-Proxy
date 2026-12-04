@@ -21,6 +21,7 @@ A free, open-source desktop intercepting proxy for debugging APIs, mobile apps, 
 
 - **One click to start.** Open Chrome, Edge, Brave, Firefox and friends already routed through Hermes and trusting its certificate, without touching system proxy settings or certificate stores.
 - **Everything in one place.** HTTP/1.1, HTTP/2, HTTPS (via a local CA) and WebSockets in a single live list.
+- **Nothing goes missing silently.** Requests show up the moment they start. The ones that never get a response stay in the list with the reason: aborted by the client, closed by a rule, server unreachable, or TLS refused because the app does not trust the certificate or pins its own.
 - **Find the needle fast.** Structured filters like `status:>=400 host:api.example.com -path:/health`, sortable columns, and one click to hide images, fonts and scripts.
 - **Change what the app sees.** Rules can delay requests, rewrite headers, return a fake response or drop the connection, with no code changes in the app under test.
 - **Replay and edit.** Re-send any request, or open it in an editor and change the URL, headers or body first.
@@ -46,6 +47,8 @@ A free, open-source desktop intercepting proxy for debugging APIs, mobile apps, 
 - Auto-generated local certificate authority, exportable from the Setup tab
 - Listen on all interfaces to capture phones, tablets, VMs and other devices on your network
 - Pause / resume recording without stopping the proxy
+- Requests are listed as soon as they start (pending), and stay listed when they fail: aborted by the client, closed by a rule, or answered by Hermes itself because the server could not be reached (that 502 is marked as not coming from the server)
+- TLS handshakes a client gives up on are listed per host, with the likely cause: the client does not trust the Hermes CA, or it pins the server certificate. Repeated attempts share one row
 - Configurable max captured body size
 
 **Inspect**
@@ -68,6 +71,7 @@ A free, open-source desktop intercepting proxy for debugging APIs, mobile apps, 
 - Leads to test by hand: reflected parameters (XSS), redirects driven by a parameter (open redirect), authenticated requests addressing objects by ID (IDOR), admin and API docs endpoints, server errors
 - Findings are grouped by check, host and subject (cookie, parameter, path template); open the affected requests in one click, mark issues reviewed, or copy a Markdown report
 - Risk column in the traffic table, and `finding:` / `severity:` filter terms
+- Hosts whose HTTPS could not be decrypted are reported as a finding, so that "no findings" for them reads as "not inspected" rather than "clean"
 
 **Automate**
 - `hermes` command-line client for scripts and AI agents: start the proxy without a window, run a command through it, list / inspect / wait for / replay requests, add rules, read findings. See [Command line](#command-line-for-scripts-and-ai-agents)
@@ -154,6 +158,7 @@ Type in the filter bar at the bottom of the traffic list (<kbd>⌘/Ctrl</kbd>+<k
 | `type:json` | Response content type |
 | `finding:any` · `finding:cors` · `finding:jwt` | Requests with a security finding, by check id or category (`transport`, `cookies`, `cors`, `headers`, `secrets`, `tokens`, `disclosure`, `attack-surface`) |
 | `severity:medium` | Requests with a finding of at least this severity (`high`, `medium`, `low`, `info`) |
+| `state:failed` · `state:pending` · `state:complete` | Requests with no response from the server (aborted, closed by a rule, server unreachable, TLS refused by the client), still in flight, or complete |
 | `-host:cdn.example.com` | Prefix any term with `-` to exclude it |
 
 Example: `method:POST status:>=400 -host:telemetry` shows failed writes, ignoring telemetry.
@@ -197,6 +202,7 @@ A typical loop:
 ```bash
 hermes start                                  # proxy in the background, no window (uses the open app if there is one)
 hermes run -- curl https://api.example.com/v2/cart     # proxy + CA variables set for that command only
+# hermes: 1 request captured: api.example.com (1).            <- report on stderr; --quiet turns it off
 eval "$(hermes env)"                          # ...or for the whole shell
 
 hermes requests host:api.example.com --no-static --since 5m
@@ -213,7 +219,25 @@ hermes export session.har status:>=400
 hermes stop
 ```
 
-Filters use the same [syntax](#filter-syntax) as the app, as plain arguments. `hermes --help` lists every command and `hermes rules --help` the rule options. Exit codes: `0` ok, `1` error, `2` usage, `3` Hermes Proxy is not running, `124` wait timed out.
+Filters use the same [syntax](#filter-syntax) as the app, as plain arguments. `hermes --help` lists every command and `hermes rules --help` the rule options. Exit codes: `0` ok, `1` error, `2` usage, `3` Hermes Proxy is not running, `4` wait blocked by a TLS refusal, `124` wait timed out. `hermes run` exits with the command's own code.
+
+#### When nothing shows up
+
+An empty list can mean three different things, and Hermes says which:
+
+```bash
+hermes run -- ./my-app
+# hermes: no traffic from this command reached the proxy. Either it made no requests, or it does not use HTTP_PROXY / HTTPS_PROXY.
+
+hermes run -- ./my-other-app
+# hermes: 12 requests captured: cdn.example.com (12).
+# hermes: TLS not decrypted for api.example.com: certificate rejected by the client (4 handshakes), nothing sent to it was captured.
+#   Other HTTPS traffic was decrypted, so the Hermes CA is trusted by some client: the one behind these hosts probably uses its own trust store or pins certificates.
+```
+
+Requests are listed from the moment they start, so the status column of `hermes requests` can also read `...` (pending, no response yet), `ERR` (no response: aborted by the client, closed by a rule, server unreachable) or `TLS` (the client gave up on the handshake for that host). `state:pending` and `state:failed` filter on it, and `hermes request <id>` gives the full reason.
+
+`hermes wait` returns once a matching request has its response, or has failed. It stops early with exit code `4` when the client refuses TLS for a host the filter names, instead of running into the timeout.
 
 The CLI talks to the app over a Unix socket in `~/.hermes-proxy/` (a named pipe on Windows) that only your user can open. Nothing is exposed on the network, but keep in mind that anything able to run `hermes` as you can read captured traffic, credentials included. With the app open, the CLI and the window show the same session: requests replayed or rules added from the command line appear in the UI.
 

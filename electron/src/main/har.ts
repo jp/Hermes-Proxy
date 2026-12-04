@@ -3,6 +3,7 @@ import { app, dialog } from 'electron';
 import { buildEntryFromHar, buildHarEntry } from './entries';
 import { broadcastEntry } from './broadcast';
 import { getEntries, getEntryById } from './state';
+import { isHttpExchange } from '../../../src/utils/capture';
 
 export const buildHarLog = (entries: ReturnType<typeof buildHarEntry>[]) => ({
   log: {
@@ -14,7 +15,7 @@ export const buildHarLog = (entries: ReturnType<typeof buildHarEntry>[]) => ({
 
 export const exportEntryAsHar = async (entryId: string) => {
   const entry = getEntryById(entryId);
-  if (!entry || entry.kind === 'websocket') return;
+  if (!entry || !isHttpExchange(entry)) return;
 
   const har = buildHarLog([buildHarEntry(entry)]);
 
@@ -28,7 +29,7 @@ export const exportEntryAsHar = async (entryId: string) => {
 };
 
 export const exportAllEntriesAsHar = async () => {
-  const entries = getEntries().filter((entry) => entry.kind !== 'websocket');
+  const entries = getEntries().filter(isHttpExchange);
   if (!entries.length) return false;
   const har = buildHarLog(entries.slice().reverse().map((entry) => buildHarEntry(entry)));
   const savePath = await dialog.showSaveDialog({
@@ -45,7 +46,7 @@ export const exportSelectedEntriesAsHar = async (entryIds: string[]) => {
   const uniqueIds = Array.from(new Set(entryIds));
   if (!uniqueIds.length) return false;
   const idSet = new Set(uniqueIds);
-  const entries = getEntries().filter((entry) => idSet.has(entry.id) && entry.kind !== 'websocket');
+  const entries = getEntries().filter((entry) => idSet.has(entry.id) && isHttpExchange(entry));
   if (!entries.length) return false;
   const har = buildHarLog(entries.slice().reverse().map((entry) => buildHarEntry(entry)));
   const savePath = await dialog.showSaveDialog({

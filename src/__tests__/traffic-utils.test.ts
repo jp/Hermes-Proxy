@@ -75,6 +75,24 @@ describe('matchesFilter', () => {
     expect(matches('type:html', entry())).toBe(false);
   });
 
+  it('filters on how far an exchange got', () => {
+    const complete = entry({ id: 'done' });
+    const pending = entry({ id: 'pending', state: 'pending', status: undefined });
+    const aborted = entry({ id: 'aborted', state: 'failed', failure: 'aborted', status: undefined, error: 'The client closed the connection.' });
+    const refused = entry({ id: 'tls', kind: 'tls', state: 'failed', failure: 'tls-cert-rejected', method: 'CONNECT', path: '', status: undefined });
+    const all = [complete, pending, aborted, refused];
+    const ids = (filter: string) => all.filter((candidate) => matchesFilter(candidate, parseFilter(filter))).map((candidate) => candidate.id);
+    expect(ids('state:pending')).toEqual(['pending']);
+    expect(ids('state:failed')).toEqual(['aborted', 'tls']);
+    expect(ids('state:complete')).toEqual(['done']);
+    expect(ids('-state:failed')).toEqual(['done', 'pending']);
+    expect(ids('is:failed method:CONNECT')).toEqual(['tls']);
+    expect(ids('state:nonsense')).toEqual([]);
+    // The reason is searchable as free text.
+    expect(ids('tls-cert-rejected')).toEqual(['tls']);
+    expect(ids('"closed the connection"')).toEqual(['aborted']);
+  });
+
   it('negates terms and requires all terms to match', () => {
     expect(matches('-host:gstatic.com', entry())).toBe(true);
     expect(matches('-host:example.com', entry())).toBe(false);

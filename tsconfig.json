@@ -13,6 +13,6 @@
     "resolveJsonModule": true,
     "types": ["vitest/globals", "vitest/importMeta", "node"]
   },
-  "include": ["src", "vitest.setup.js"],
+  "include": ["src", "vitest.setup.js", "electron/src/types"],
   "exclude": ["dist", "node_modules", "coverage"]
 }

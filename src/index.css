@@ -646,6 +646,18 @@ tbody tr.selected {
   background: #f87171;
 }
 
+/* A request still in flight: no outcome yet, so no colour that suggests one. */
+.status-pending {
+  background: #475569;
+  color: #e2e8f0;
+}
+
+.status-ok.status-pending,
+.status-warn.status-pending,
+.status-bad.status-pending {
+  opacity: 0.6;
+}
+
 .details-grid {
   display: grid;
   grid-template-columns: 1fr;

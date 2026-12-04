@@ -1,6 +1,6 @@
 import type { HeaderMap, HeaderValue } from '../types';
 
-const statusTone = (status?: number) => {
+const statusTone = (status?: number | null) => {
   if (!status) return 'status-warn';
   if (status >= 500) return 'status-bad';
   if (status >= 400) return 'status-warn';

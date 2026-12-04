@@ -46,6 +46,42 @@ const jwt = (header: object, payload: object, signature = 'c2lnbmF0dXJl') =>
 
 const checkIds = (candidate: ProxyEntry) => analyzeEntry(candidate).map((finding) => finding.checkId);
 
+describe('findings: traffic that was not seen', () => {
+  const refused = (overrides: Partial<ProxyEntry> = {}) =>
+    entry({ kind: 'tls', state: 'failed', failure: 'tls-cert-rejected', method: 'CONNECT', path: '', status: undefined, responseHeaders: {}, ...overrides });
+
+  it('flags hosts whose TLS the client refused, since no other check could run on them', () => {
+    const findings = analyzeEntry(refused({ tlsAttempts: 4 }));
+    expect(findings.map((finding) => finding.checkId)).toEqual(['tls-not-decrypted']);
+    expect(findings[0].evidence).toBe('certificate rejected by the client, 4 handshakes');
+    expect(checkIds(refused({ failure: 'tls-dropped' }))).toEqual(['tls-not-decrypted']);
+    expect(getEntryMaxSeverity(refused())).toBe('info');
+    expect(matchesFilter(refused(), parseFilter('finding:transport'))).toBe(true);
+  });
+
+  it('groups them by host', () => {
+    const issues = collectIssues([refused({ host: 'pinned.example.com' }), refused({ host: 'pinned.example.com' }), refused({ host: 'other.example.com' })]);
+    expect(issues.map((issue) => [issue.check.id, issue.host, issue.occurrences.length])).toEqual([
+      ['tls-not-decrypted', 'other.example.com', 1],
+      ['tls-not-decrypted', 'pinned.example.com', 2],
+    ]);
+  });
+
+  it('does not blame the client for other handshake failures', () => {
+    expect(checkIds(refused({ failure: 'tls-error' }))).toEqual([]);
+  });
+
+  it('does not judge the server on a response Hermes made up', () => {
+    const made = { status: 502, responseBody: 'Error: getaddrinfo ENOTFOUND api.example.com\n    at GetAddrInfoReqWrap.onlookup (node:dns:120:26)' };
+    expect(checkIds(entry(made))).toContain('server-error');
+    expect(checkIds(entry({ ...made, state: 'failed', failure: 'upstream' }))).toEqual([]);
+    // What the client sent is still checked.
+    expect(
+      checkIds(entry({ ...made, state: 'failed', failure: 'upstream', protocol: 'http:', requestHeaders: { authorization: 'Bearer abc' } })),
+    ).toEqual(['cleartext-credentials']);
+  });
+});
+
 describe('findings: baseline', () => {
   it('reports nothing for a well-configured page and an anonymous API call', () => {
     expect(checkIds(html())).toEqual([]);

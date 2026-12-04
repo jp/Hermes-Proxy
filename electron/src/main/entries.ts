@@ -1,4 +1,4 @@
-import type { HeaderMap, ProxyEntry } from './types';
+import type { EntryState, FailureReason, HeaderMap, ProxyEntry } from './types';
 import {
   binaryPreview,
   bodyToText,
@@ -78,7 +78,7 @@ export const buildEntryFromHar = (harEntry: any): ProxyEntry => {
     requestDecodedSize: decodedRequest?.length ?? null,
     responseDecodedSize: decodedResponse?.length ?? null,
     durationMs: typeof harEntry.time === 'number' ? harEntry.time : null,
-    error: null,
+    error: typeof response._error === 'string' && response._error ? response._error : null,
     requestStartAt: Number.isFinite(startedAt) ? startedAt : null,
     requestEndAt,
     responseStartAt,
@@ -89,7 +89,13 @@ export const buildEntryFromHar = (harEntry: any): ProxyEntry => {
   };
 };
 
+export const newEntryId = () => `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+
 type BuildEntryInput = {
+  /** Reuse an id to update an entry already recorded (a pending request getting its response). */
+  id?: string;
+  state?: EntryState;
+  failure?: FailureReason | null;
   target: URL;
   request: {
     method?: string;
@@ -113,6 +119,9 @@ type BuildEntryInput = {
 };
 
 export const buildEntry = ({
+  id,
+  state,
+  failure,
   target,
   request,
   status,
@@ -128,8 +137,10 @@ export const buildEntry = ({
   responseStartAt,
   responseEndAt,
 }: BuildEntryInput): ProxyEntry => ({
-  id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
+  id: id ?? newEntryId(),
   kind: 'http',
+  ...(state ? { state } : {}),
+  ...(failure ? { failure } : {}),
   timestamp: new Date(requestStartAt ?? Date.now()).toISOString(),
   url: buildEntryUrl({
     protocol: target.protocol || 'http:',
@@ -231,6 +242,8 @@ export const buildHarEntry = (entry: ProxyEntry) => ({
     redirectURL: '',
     headersSize: -1,
     bodySize: entry.responseBody ? Buffer.byteLength(entry.responseBody) : 0,
+    // Same custom field as browser exports: why there is no (real) response.
+    ...(entry.error ? { _error: entry.error } : {}),
   },
   cache: {},
   timings: {

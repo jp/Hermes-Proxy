@@ -10,15 +10,16 @@ entryEvents.setMaxListeners(0);
 /**
  * Records an entry and sends it to every window. While capture is paused, new
  * entries are dropped but updates to already-recorded ones still go through.
- * `force` is for user-initiated entries (replays, HAR imports).
+ * `force` is for user-initiated entries (replays, HAR imports). Returns whether it was recorded.
  */
 export const broadcastEntry = (entry: ProxyEntry, options: { force?: boolean } = {}) => {
-  if (!options.force && isCapturePaused() && !hasEntry(entry.id)) return;
+  if (!options.force && isCapturePaused() && !hasEntry(entry.id)) return false;
   addEntry(entry);
   entryEvents.emit('entry', entry);
   BrowserWindow.getAllWindows().forEach((win) => {
     win.webContents.send('proxy-entry', entry);
   });
+  return true;
 };
 
 export const broadcastCaReady = () => {

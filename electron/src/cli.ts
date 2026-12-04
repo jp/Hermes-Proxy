@@ -7,13 +7,16 @@ import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { parseArgs } from 'util';
-import type { EntryDetail, EntrySummary, RuleSpec } from './main/agent';
+import type { CaptureSummary, EntryDetail, EntrySummary, RuleSpec } from './main/agent';
 import { getControlDir, getControlLogPath, getControlSocketPath } from './main/control-path';
 import type { Rule } from './main/types';
+import { failureLabel } from '../../src/utils/capture';
 
 export const EXIT_ERROR = 1;
 export const EXIT_USAGE = 2;
 export const EXIT_NOT_RUNNING = 3;
+/** `wait` gave up: the client refuses TLS for the awaited host, so the request cannot be captured. */
+export const EXIT_BLOCKED = 4;
 export const EXIT_TIMEOUT = 124;
 
 export class CliError extends Error {
@@ -34,13 +37,13 @@ Proxy
   stop                       Quit the running Hermes Proxy
   status                     Proxy address, CA certificate path, capture state
   env                        Print "export ..." lines that route a shell through the proxy
-  run -- <command...>        Run a command with its traffic going through the proxy
+  run -- <command...>        Run a command through the proxy, then report what was captured
   browser [<id>]             List supported browsers, or open one through the proxy
 
 Traffic
   requests [filter]          List captured requests (most recent 50, oldest first)
   request <id>               Show one request: headers, bodies, findings
-  wait [filter]              Block until a matching request is captured
+  wait [filter]              Block until a matching request has its response (or has failed)
   replay <id>                Send a captured request again, optionally modified
   findings [filter]          Passive security findings on captured traffic
   export [file] [filter]     Write captured traffic as HAR (stdout without a file)
@@ -66,6 +69,7 @@ Filter expressions (space-separated terms, all must match)
   method:POST  status:404  status:4xx  status:>=400
   host:*.example.com  path:/api  type:json
   finding:any  finding:cors  severity:medium
+  state:pending  state:failed  No response yet / no response at all (see below)
   -host:cdn.example.com      A leading "-" excludes
 
 Request options
@@ -73,7 +77,9 @@ Request options
   request <id> --response-body          Only the full response body (pipe it to a file or jq)
   request <id> --request-body           Only the full request body
   request <id> --curl                   The request as a curl command
-  wait --timeout <seconds> --count <n>  Defaults: 30 seconds, 1 request. Exits 124 on timeout
+  wait --timeout <seconds> --count <n>  Defaults: 30 seconds, 1 request. Exits 124 on timeout,
+                                        4 when the client refuses TLS for the awaited host
+  run --quiet -- <command...>           No capture report after the command
   replay <id> [--method M] [--url U] [-H "Name: value"]... [--remove-header Name]...
               [--body <text> | --body-file <path>]
   findings --severity <level> [--markdown]
@@ -84,8 +90,16 @@ Typical loop
   hermes request <id>
   hermes replay <id> -H "Authorization: Bearer other" --json
 
+Requests are listed as soon as they start, so nothing goes missing silently. In the status column:
+  ...   pending: no response yet
+  ERR   failed: aborted by the client, closed by a rule, or the server could not be reached
+  TLS   the client gave up on the TLS handshake for that host (it does not trust the Hermes CA, or
+        pins the server certificate): its requests to that host were never seen
+After "hermes run", a report on stderr says what was captured and what was not.
+
 Request ids can be shortened to the 8 characters shown by "hermes requests".
-Exit codes: 0 ok, 1 error, 2 usage, 3 Hermes Proxy is not running, 124 wait timed out.
+Exit codes: 0 ok, 1 error, 2 usage, 3 Hermes Proxy is not running, 4 wait blocked by a TLS refusal,
+124 wait timed out. "hermes run" exits with the command's own code.
 `;
 
 export const RULES_HELP = `hermes rules - change matching traffic on the fly
@@ -195,24 +209,34 @@ const formatClock = (iso: string | null) => {
 
 const MAX_LIST_URL = 160;
 
+const pluralize = (count: number, noun: string) => `${count} ${noun}${count === 1 ? '' : 's'}`;
+
+/** The status when there is one, otherwise how far the exchange got. */
+const statusColumn = (entry: Pick<EntrySummary, 'kind' | 'status' | 'state' | 'error'>) => {
+  if (entry.kind === 'tls') return 'TLS';
+  if (entry.status !== null && entry.status !== undefined) return String(entry.status);
+  if (entry.state === 'pending') return '...';
+  return entry.state === 'failed' || entry.error ? 'ERR' : '---';
+};
+
 export const formatSummaryLine = (entry: EntrySummary) => {
   const url = entry.url.length > MAX_LIST_URL ? `${entry.url.slice(0, MAX_LIST_URL - 1)}…` : entry.url;
-  const parts = [
-    shortId(entry.id),
-    formatClock(entry.time),
-    String(entry.status ?? (entry.error ? 'ERR' : '---')).padEnd(3),
-    entry.method.padEnd(4),
-    url,
-  ];
+  const parts = [shortId(entry.id), formatClock(entry.time), statusColumn(entry).padEnd(3), entry.method.padEnd(4), url];
   const extras: string[] = [];
-  if (entry.kind === 'websocket') {
+  if (entry.kind === 'tls') {
+    extras.push(pluralize(entry.attempts ?? 1, 'handshake'));
+  } else if (entry.kind === 'websocket') {
     extras.push(`${entry.webSocketState || 'ws'}, ${entry.webSocketMessages ?? 0} msgs`);
   } else {
     if (entry.type) extras.push(entry.type);
-    extras.push(formatBytes(entry.responseSize));
+    // No size before there is a response.
+    if (entry.status !== null) extras.push(formatBytes(entry.responseSize));
     if (entry.durationMs !== null) extras.push(`${entry.durationMs}ms`);
   }
-  if (entry.error) extras.push(`error: ${entry.error}`);
+  if (entry.state === 'pending') extras.push('pending');
+  // The list gets the short reason; "hermes request <id>" has the full sentence.
+  if (entry.failure) extras.push(`failed: ${failureLabel(entry.failure)}`);
+  else if (entry.error) extras.push(`error: ${entry.error}`);
   if (entry.severity) extras.push(`finding:${entry.severity}`);
   return `${parts.join(' ')}  [${extras.join(', ')}]`;
 };
@@ -232,13 +256,81 @@ const formatBody = (label: string, body: EntryDetail['requestBody'], id: string,
   return lines;
 };
 
+const formatFindings = (detail: EntryDetail) => {
+  if (!detail.findings.length) return [];
+  return [
+    '',
+    '--- findings',
+    ...detail.findings.map(
+      (finding) => `[${finding.severity}] ${finding.title}${finding.subject ? ` (${finding.subject})` : ''}: ${finding.evidence}`,
+    ),
+  ];
+};
+
+const MAX_REPORTED_FAILURES = 3;
+
+/**
+ * What "hermes run" says once the command has exited. The point is to never leave "no requests
+ * listed" open to interpretation: nothing was sent, the proxy was bypassed, or TLS was refused.
+ */
+export const formatCaptureReport = (summary: CaptureSummary) => {
+  const lines: string[] = [];
+  const refused = summary.tlsFailures.filter((failure) => failure.certificateRefused);
+  if (!summary.requests && !summary.tlsFailures.length) {
+    return [
+      'no traffic from this command reached the proxy. Either it made no requests, or it does not use HTTP_PROXY / HTTPS_PROXY.',
+    ];
+  }
+
+  if (summary.requests) {
+    const hosts = summary.hosts.map((host) => `${host.host} (${host.requests})`);
+    const otherHosts = summary.requests - summary.hosts.reduce((total, host) => total + host.requests, 0);
+    if (otherHosts > 0) hosts.push(`others (${otherHosts})`);
+    const problems = [
+      summary.failed ? `${summary.failed} failed` : '',
+      summary.pending ? `${summary.pending} still pending` : '',
+    ].filter(Boolean);
+    lines.push(`${pluralize(summary.requests, 'request')} captured: ${hosts.join(', ')}${problems.length ? `. ${problems.join(', ')}` : ''}.`);
+    for (const failure of summary.failures.slice(0, MAX_REPORTED_FAILURES)) {
+      lines.push(`  failed ${shortId(failure.id)} ${failure.method} ${failure.url}: ${failureLabel(failure.failure) || failure.error}`);
+    }
+    if (summary.failed > MAX_REPORTED_FAILURES) lines.push(`  … ${summary.failed - MAX_REPORTED_FAILURES} more (hermes requests state:failed)`);
+  } else {
+    lines.push('no request was captured.');
+  }
+
+  for (const failure of summary.tlsFailures) {
+    const captured = failure.requests
+      ? `${pluralize(failure.requests, 'other request')} to it ${failure.requests === 1 ? 'was' : 'were'} captured`
+      : 'nothing sent to it was captured';
+    lines.push(`TLS not decrypted for ${failure.host}: ${failureLabel(failure.failure)} (${pluralize(failure.attempts, 'handshake')}), ${captured}.`);
+  }
+  if (refused.length) {
+    lines.push(
+      summary.decryptedTls
+        ? '  Other HTTPS traffic was decrypted, so the Hermes CA is trusted by some client: the one behind these hosts probably uses its own trust store or pins certificates.'
+        : '  No HTTPS traffic was decrypted: the client most likely does not trust the Hermes CA. "hermes env" lists the variables common runtimes read.',
+    );
+  }
+  return lines;
+};
+
 export const formatDetail = (detail: EntryDetail) => {
   const lines = [
     `${detail.method} ${detail.url}`,
     `id: ${detail.id}   time: ${detail.time || '-'}   status: ${detail.status ?? '-'}` +
       `${detail.durationMs !== null ? `   duration: ${detail.durationMs}ms` : ''}`,
   ];
+  if (detail.state === 'pending') lines.push(`state: pending (${detail.status === null ? 'no response yet' : 'response in progress'})`);
+  if (detail.state === 'failed') {
+    lines.push(`state: failed (${failureLabel(detail.failure) || 'no response'})${detail.kind === 'tls' ? `, ${pluralize(detail.attempts ?? 1, 'handshake')}` : ''}`);
+  }
   if (detail.error) lines.push(`error: ${detail.error}`);
+  if (detail.kind === 'tls') {
+    // No request was ever seen: there is nothing else to show but the findings.
+    lines.push(...formatFindings(detail));
+    return lines.join('\n');
+  }
   lines.push('', `--- request${detail.requestHttpVersion ? ` (${detail.requestHttpVersion})` : ''}`);
   lines.push(...formatHeaders(detail.requestHeaders));
   lines.push(...formatBody('request', detail.requestBody, detail.id, '--request-body'));
@@ -254,12 +346,7 @@ export const formatDetail = (detail: EntryDetail) => {
       lines.push(`${arrow} ${content}`);
     }
   }
-  if (detail.findings.length) {
-    lines.push('', '--- findings');
-    for (const finding of detail.findings) {
-      lines.push(`[${finding.severity}] ${finding.title}${finding.subject ? ` (${finding.subject})` : ''}: ${finding.evidence}`);
-    }
-  }
+  lines.push(...formatFindings(detail));
   return lines.join('\n');
 };
 
@@ -414,10 +501,26 @@ const startApp = async (api: ApiCall, io: Io, values: Record<string, any>) => {
   io.out('Route a shell through it with: eval "$(hermes env)"   or one command with: hermes run -- <command>');
 };
 
-const runThroughProxy = async (api: ApiCall, command: string[]) => {
-  if (!command.length) throw new CliError('Usage: hermes run -- <command> [args...]', EXIT_USAGE);
+/** How long the report waits for requests the command left in flight to end (they are aborted as it exits). */
+const RUN_SETTLE_MS = 1000;
+
+const runThroughProxy = async (api: ApiCall, io: Io, command: string[], options: { quiet?: boolean } = {}) => {
+  if (!command.length) throw new CliError('Usage: hermes run [--quiet] -- <command> [args...]', EXIT_USAGE);
   const { env } = await api('GET', '/env');
-  return new Promise<number>((resolve, reject) => {
+  const startedAt = Date.now();
+  const exitCode = await spawnThroughProxy(command, env);
+  if (!options.quiet) {
+    // The report must never change the outcome of the command.
+    const summary: CaptureSummary | null = await api('GET', '/summary', {
+      query: { since: startedAt, settleMs: RUN_SETTLE_MS },
+    }).catch(() => null);
+    if (summary) formatCaptureReport(summary).forEach((line) => io.err(line.startsWith(' ') ? line : `hermes: ${line}`));
+  }
+  return exitCode;
+};
+
+const spawnThroughProxy = (command: string[], env: Record<string, string>) =>
+  new Promise<number>((resolve, reject) => {
     const child = spawn(command[0], command.slice(1), { stdio: 'inherit', env: { ...process.env, ...env } });
     const forward = (signal: NodeJS.Signals) => () => child.kill(signal);
     const onInt = forward('SIGINT');
@@ -437,7 +540,6 @@ const runThroughProxy = async (api: ApiCall, command: string[]) => {
       resolve(code ?? (signal ? 128 : 1));
     });
   });
-};
 
 // ---------------------------------------------------------------------------
 // Commands
@@ -547,7 +649,17 @@ export const run = async (argv: string[], api: ApiCall = callControlApi, io: Io 
       io.out(`Hermes Proxy ${status.version} (pid ${status.pid}${status.headless ? ', no window' : ''})`);
       io.out(`proxy:    ${status.ready ? status.proxyUrl : 'starting…'}${status.lanHost ? `  (other devices: ${status.lanHost}:${status.proxyPort})` : ''}`);
       io.out(`CA cert:  ${status.caCertPath || '(not ready)'}`);
-      io.out(`capture:  ${status.capturePaused ? 'paused' : 'recording'}, ${status.requests} requests, ${status.rules} rules`);
+      const capture: CaptureSummary | undefined = status.capture;
+      const problems = capture
+        ? [capture.failed ? `${capture.failed} failed` : '', capture.pending ? `${capture.pending} pending` : ''].filter(Boolean)
+        : [];
+      io.out(
+        `capture:  ${status.capturePaused ? 'paused' : 'recording'}, ${capture?.requests ?? status.requests} requests` +
+          `${problems.length ? ` (${problems.join(', ')})` : ''}, ${status.rules} rules`,
+      );
+      for (const failure of capture?.tlsFailures || []) {
+        io.out(`no TLS:   ${failure.host}: ${failureLabel(failure.failure)} (${pluralize(failure.attempts, 'handshake')})`);
+      }
       return 0;
     }
     case 'env': {
@@ -558,8 +670,11 @@ export const run = async (argv: string[], api: ApiCall = callControlApi, io: Io 
       return 0;
     }
     case 'run': {
+      // Options are only read before "--": without it, everything is the command.
       const separator = args.indexOf('--');
-      return runThroughProxy(api, separator >= 0 ? args.slice(separator + 1) : args);
+      if (separator < 0) return runThroughProxy(api, io, args);
+      const { values } = parseCommandArgs(args.slice(0, separator), { quiet: { type: 'boolean', short: 'q' } });
+      return runThroughProxy(api, io, args.slice(separator + 1), { quiet: values.quiet });
     }
     case 'browser':
     case 'browsers': {
@@ -635,8 +750,18 @@ export const run = async (argv: string[], api: ApiCall = callControlApi, io: Io 
       });
       if (values.json) json(data);
       else data.entries.forEach((entry: EntrySummary) => io.out(formatSummaryLine(entry)));
+      if (data.blockedBy) {
+        io.err(`Gave up waiting: ${data.blockedBy.error || `the client refused TLS for ${data.blockedBy.url}.`}`);
+        return EXIT_BLOCKED;
+      }
       if (data.timedOut) {
         io.err(`Timed out after ${timeoutSeconds}s waiting for a matching request.`);
+        const refusedHosts = Array.from(
+          new Set<string>((data.tlsFailures || []).map((entry: EntrySummary) => entry.url.replace(/^https:\/\//, ''))),
+        );
+        if (refusedHosts.length) {
+          io.err(`Meanwhile the client gave up on TLS for ${refusedHosts.join(', ')}: requests to ${refusedHosts.length === 1 ? 'it' : 'them'} cannot be captured (hermes requests state:failed).`);
+        }
         return EXIT_TIMEOUT;
       }
       return 0;

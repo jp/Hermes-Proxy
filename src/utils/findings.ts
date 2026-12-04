@@ -1,4 +1,5 @@
 import type { HeaderMap, ProxyEntry } from '../types';
+import { failureLabel, isCertificateRefusal, isTlsFailure } from './capture';
 import { buildEntryUrl, getHeaderValue } from './http';
 
 /**
@@ -53,6 +54,13 @@ export const CHECKS = defineChecks({
     category: 'transport',
     description:
       'An HTTPS page pulled this resource over plain HTTP. A network attacker can tamper with it; scripts and stylesheets loaded this way compromise the whole page.',
+  },
+  'tls-not-decrypted': {
+    title: 'HTTPS traffic not decrypted (certificate refused by the client)',
+    severity: 'info',
+    category: 'transport',
+    description:
+      'A client refused the Hermes certificate for this host, so what it sent was never seen and no check ran on it: for this host, no other finding means "not inspected", not "clean". Either the client does not trust the Hermes CA (many runtimes ignore the system certificate store), or it pins the server certificate. If other clients decrypt fine with the same CA, pinning is the likely cause.',
   },
   'basic-auth': {
     title: 'HTTP Basic authentication',
@@ -794,16 +802,31 @@ const IGNORED_HOSTS = new Set(['hermes.proxy']);
 // Entries are replaced (new object) whenever they change, so a WeakMap cache stays correct.
 const findingsCache = new WeakMap<ProxyEntry, Finding[]>();
 
-export const analyzeEntry = (entry: ProxyEntry): Finding[] => {
-  if (IGNORED_HOSTS.has(hostName(entry.host || ''))) return [];
+export const analyzeEntry = (captured: ProxyEntry): Finding[] => {
+  if (IGNORED_HOSTS.has(hostName(captured.host || ''))) return [];
   const findings: Finding[] = [];
   const seen = new Set<string>();
   const emit: Emit = (checkId, subject, evidence) => {
     const key = `${checkId}\u0000${subject}`;
     if (seen.has(key)) return;
     seen.add(key);
-    findings.push({ checkId, entryId: entry.id, subject, evidence });
+    findings.push({ checkId, entryId: captured.id, subject, evidence });
   };
+
+  // A handshake the client gave up on: there is no request to check, and that is the finding.
+  if (isTlsFailure(captured)) {
+    if (isCertificateRefusal(captured.failure)) {
+      const attempts = captured.tlsAttempts ?? 1;
+      emit('tls-not-decrypted', '', `${failureLabel(captured.failure)}${attempts > 1 ? `, ${attempts} handshakes` : ''}`);
+    }
+    return findings;
+  }
+
+  // A response Hermes made up because it could not reach the server says nothing about the server.
+  const entry: ProxyEntry =
+    captured.failure === 'upstream'
+      ? { ...captured, status: undefined, responseHeaders: {}, responseBody: '', responseDecodedBody: undefined }
+      : captured;
 
   const body = entry.kind === 'websocket' ? '' : responseText(entry);
   checkTransport(entry, emit);

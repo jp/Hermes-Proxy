@@ -2,8 +2,9 @@
  * Views of captured traffic for the control API and the `hermes` CLI: compact summaries,
  * size-capped details, time windows. No Electron imports, so it can be unit tested.
  */
-import type { HeaderMap, ProxyEntry, Rule } from './types';
+import type { FailureReason, HeaderMap, ProxyEntry, Rule } from './types';
 import type { ProxyEntry as UiProxyEntry } from '../../../src/types';
+import { isCertificateRefusal, isFailed, isPending, isTlsFailure } from '../../../src/utils/capture';
 import { isStaticAsset, matchesFilter, parseFilter } from '../../../src/utils/filter';
 import { CHECKS, collectIssues, getEntryFindings, getEntryMaxSeverity, isSeverity, severityRank } from '../../../src/utils/findings';
 import { buildEntryUrl } from './entries';
@@ -61,6 +62,16 @@ export const buildEntryMatcher = (query: EntryQuery = {}) => {
   };
 };
 
+/**
+ * A failed TLS handshake has a host and nothing else to match on. This tells whether it concerns
+ * the host a filter names (through its `host:` terms). Null when the filter names no host.
+ */
+export const buildHostMatcher = (filter: string | null | undefined) => {
+  const hostTerms = parseFilter(filter || '').filter((term) => term.field === 'host');
+  if (!hostTerms.some((term) => !term.negate)) return null;
+  return (entry: ProxyEntry) => matchesFilter(asUi(entry), hostTerms);
+};
+
 /** Matching entries, in the order given (the app stores newest first). */
 export const selectEntries = (entries: ProxyEntry[], query: EntryQuery = {}) => {
   const matches = buildEntryMatcher(query);
@@ -70,7 +81,8 @@ export const selectEntries = (entries: ProxyEntry[], query: EntryQuery = {}) => 
 export interface EntrySummary {
   id: string;
   time: string | null;
-  kind: 'http' | 'websocket';
+  /** 'tls': a TLS handshake the client gave up on. No request was seen, `url` is only the host. */
+  kind: 'http' | 'websocket' | 'tls';
   method: string;
   status: number | null;
   url: string;
@@ -78,6 +90,11 @@ export interface EntrySummary {
   requestSize: number;
   responseSize: number;
   durationMs: number | null;
+  /** Only when not complete: 'pending' (no outcome yet) or 'failed' (no response from the server). */
+  state?: 'pending' | 'failed';
+  failure?: FailureReason;
+  /** For kind 'tls': failed handshakes folded into this entry. */
+  attempts?: number;
   error?: string;
   severity?: string;
   webSocketState?: string;
@@ -89,7 +106,7 @@ export const summarizeEntry = (entry: ProxyEntry): EntrySummary => {
   const summary: EntrySummary = {
     id: entry.id,
     time: entry.timestamp ? String(entry.timestamp) : null,
-    kind: isWebSocket ? 'websocket' : 'http',
+    kind: isWebSocket ? 'websocket' : isTlsFailure(entry) ? 'tls' : 'http',
     method: isWebSocket ? 'WS' : entry.method,
     status: typeof entry.status === 'number' ? entry.status : null,
     url: buildEntryUrl(entry),
@@ -98,6 +115,10 @@ export const summarizeEntry = (entry: ProxyEntry): EntrySummary => {
     responseSize: entry.responseBodySize || 0,
     durationMs: typeof entry.durationMs === 'number' ? Math.round(entry.durationMs) : null,
   };
+  if (isPending(entry)) summary.state = 'pending';
+  else if (isFailed(entry)) summary.state = 'failed';
+  if (entry.failure) summary.failure = entry.failure;
+  if (isTlsFailure(entry)) summary.attempts = entry.tlsAttempts ?? 1;
   if (entry.error) summary.error = entry.error;
   const severity = getEntryMaxSeverity(asUi(entry));
   if (severity) summary.severity = severity;
@@ -123,6 +144,85 @@ export const resolveEntry = (entries: ProxyEntry[], idOrFragment: string): Proxy
     throw new AgentError(409, `"${needle}" matches ${matches.length} requests. Use a longer id.`);
   }
   throw new AgentError(404, `No captured request with id "${needle}". It may have been cleared or pushed out of history.`);
+};
+
+/**
+ * What happened to the traffic of a time window: how much was captured, what failed, and which hosts
+ * could not be decrypted. This is what tells "the program made no requests" apart from "its requests
+ * never became readable".
+ */
+export interface CaptureSummary {
+  since: string | null;
+  /** Requests and WebSocket connections seen (failed TLS handshakes are not requests). */
+  requests: number;
+  completed: number;
+  pending: number;
+  failed: number;
+  /** HTTPS / WSS exchanges that were decrypted: proof that at least one client trusts the Hermes CA. */
+  decryptedTls: number;
+  hosts: Array<{ host: string; requests: number }>;
+  failures: Array<{ id: string; method: string; url: string; failure: FailureReason | null; error: string }>;
+  /** Hosts whose TLS handshake the client gave up on. `requests` counts what was still captured for that host. */
+  tlsFailures: Array<{ host: string; failure: FailureReason; attempts: number; requests: number; certificateRefused: boolean }>;
+}
+
+const MAX_SUMMARY_HOSTS = 8;
+const MAX_SUMMARY_FAILURES = 10;
+
+const hostOnly = (host: string) => host.replace(/:\d+$/, '').toLowerCase();
+
+export const summarizeCapture = (entries: ProxyEntry[], since: number | null = null): CaptureSummary => {
+  const inWindow = entries.filter((entry) => since === null || entryTime(entry) >= since);
+  const exchanges = inWindow.filter((entry) => !isTlsFailure(entry));
+  const requestsByHost = new Map<string, number>();
+  for (const entry of exchanges) requestsByHost.set(entry.host, (requestsByHost.get(entry.host) || 0) + 1);
+  const requestsByHostName = new Map<string, number>();
+  for (const [host, count] of requestsByHost) {
+    requestsByHostName.set(hostOnly(host), (requestsByHostName.get(hostOnly(host)) || 0) + count);
+  }
+
+  const tlsByHost = new Map<string, CaptureSummary['tlsFailures'][number]>();
+  for (const entry of inWindow) {
+    if (!isTlsFailure(entry) || !entry.failure) continue;
+    const key = `${entry.host}|${entry.failure}`;
+    const existing = tlsByHost.get(key);
+    if (existing) existing.attempts += entry.tlsAttempts ?? 1;
+    else {
+      tlsByHost.set(key, {
+        host: entry.host,
+        failure: entry.failure,
+        attempts: entry.tlsAttempts ?? 1,
+        requests: requestsByHostName.get(hostOnly(entry.host)) || 0,
+        certificateRefused: isCertificateRefusal(entry.failure),
+      });
+    }
+  }
+
+  const failed = exchanges.filter((entry) => isFailed(entry));
+  return {
+    since: since === null ? null : new Date(since).toISOString(),
+    requests: exchanges.length,
+    completed: exchanges.filter((entry) => !isFailed(entry) && !isPending(entry)).length,
+    pending: exchanges.filter((entry) => isPending(entry)).length,
+    failed: failed.length,
+    // Any HTTPS exchange at all means the handshake worked and the request was read.
+    decryptedTls: exchanges.filter((entry) => /^(https|wss):?$/i.test(entry.protocol || '')).length,
+    hosts: Array.from(requestsByHost, ([host, requests]) => ({ host, requests }))
+      .sort((a, b) => b.requests - a.requests || a.host.localeCompare(b.host))
+      .slice(0, MAX_SUMMARY_HOSTS),
+    // Stored newest first: report the oldest first.
+    failures: failed
+      .slice(0, MAX_SUMMARY_FAILURES)
+      .reverse()
+      .map((entry) => ({
+        id: entry.id,
+        method: entry.kind === 'websocket' ? 'WS' : entry.method,
+        url: buildEntryUrl(entry),
+        failure: entry.failure ?? null,
+        error: entry.error || '',
+      })),
+    tlsFailures: Array.from(tlsByHost.values()).sort((a, b) => b.attempts - a.attempts || a.host.localeCompare(b.host)),
+  };
 };
 
 export interface BodyView {

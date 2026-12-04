@@ -4,6 +4,7 @@ import { buildCurlCommand, buildFetchCommand, buildPowerShellCommand } from './c
 import { buildEntryUrl } from './entries';
 import { exportEntryAsHar, exportSelectedEntriesAsHar } from './har';
 import { getEntryById } from './state';
+import { isHttpExchange } from '../../../src/utils/capture';
 
 export const showTrafficContextMenu = (
   event: Electron.IpcMainInvokeEvent,
@@ -39,7 +40,7 @@ export const showTrafficContextMenu = (
 
   const entryId = uniqueIds[0];
   const entry = entryId ? getEntryById(entryId) : null;
-  const isHttpEntry = Boolean(entry) && entry?.kind !== 'websocket';
+  const isHttpEntry = Boolean(entry) && isHttpExchange(entry!);
   const menu = Menu.buildFromTemplate([
     {
       label: 'Add matching rule',

@@ -12,14 +12,17 @@ import {
   DEFAULT_MAX_BODY_BYTES,
   buildEntryDetail,
   buildEntryMatcher,
+  buildHostMatcher,
   buildProxyEnv,
   buildRuleFromSpec,
   collectEntryIssues,
+  entryTime as entryTimeOf,
   getBodyText,
   mergeReplayHeaders,
   parseSince,
   resolveEntry,
   selectEntries,
+  summarizeCapture,
   summarizeEntry,
 } from './agent';
 import {
@@ -49,11 +52,13 @@ import {
   setRules,
 } from './state';
 import type { ProxyEntry, Rule } from './types';
+import { isHttpExchange, isPending, isTlsFailure } from '../../../src/utils/capture';
 import { issuesToMarkdown } from '../../../src/utils/findings';
 
 const MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024;
 const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
 const MAX_WAIT_TIMEOUT_MS = 60 * 60 * 1000;
+const MAX_SETTLE_MS = 10_000;
 
 let server: http.Server | null = null;
 let listeningPath: string | null = null;
@@ -115,6 +120,7 @@ const getStatus = () => {
     capturePaused: isCapturePaused(),
     requests: getEntries().length,
     rules: getRules().length,
+    capture: summarizeCapture(getEntries()),
   };
 };
 
@@ -137,28 +143,68 @@ const findRule = (id: string) => {
   throw new AgentError(matches.length ? 409 : 404, matches.length ? `"${id}" matches several rules.` : `No rule "${id}".`);
 };
 
-/** Resolves once `count` matching entries exist: recent ones already captured, or new ones as they arrive. */
+/**
+ * Resolves once `count` matching entries exist: recent ones already captured, or new ones as they arrive.
+ *
+ * Requests are recorded as soon as they start, so only settled ones count: a wait returns when the
+ * response is there (or the request has failed), not when the request leaves.
+ *
+ * A failed TLS handshake has no method or path to match. It ends the wait early instead, when the
+ * filter names its host: the awaited request cannot be captured, and timing out would not say why.
+ */
 const waitForEntries = (query: Query, res: http.ServerResponse) =>
-  new Promise<{ timedOut: boolean; entries: ReturnType<typeof summarizeEntry>[] }>((resolve) => {
+  new Promise<{
+    timedOut: boolean;
+    entries: ReturnType<typeof summarizeEntry>[];
+    blockedBy?: ReturnType<typeof summarizeEntry>;
+    tlsFailures: ReturnType<typeof summarizeEntry>[];
+  }>((resolve) => {
     const count = Math.max(1, intParam(query, 'count', 1));
     const timeoutMs = Math.min(MAX_WAIT_TIMEOUT_MS, intParam(query, 'timeoutMs', DEFAULT_WAIT_TIMEOUT_MS));
     const since = parseSince(query.get('since')) ?? Date.now();
-    const matches = buildEntryMatcher({ filter: query.get('filter'), since, noStatic: query.get('noStatic') === '1' });
+    const filter = query.get('filter');
+    const matches = buildEntryMatcher({ filter, since, noStatic: query.get('noStatic') === '1' });
+    const settled = (entry: ProxyEntry) => !isPending(entry) && !isTlsFailure(entry);
+    const matchesHost = buildHostMatcher(filter);
+    const blocks = (entry: ProxyEntry) => isTlsFailure(entry) && Boolean(matchesHost?.(entry));
+
     const found = new Map<string, ProxyEntry>();
-    selectEntries(getEntries(), { filter: query.get('filter'), since, noStatic: query.get('noStatic') === '1' })
-      .reverse()
-      .forEach((entry) => found.set(entry.id, entry));
+    const tlsFailures = new Map<string, ProxyEntry>();
+    let blockedBy: ProxyEntry | null = null;
+    // Stored newest first: go through what is already there oldest first.
+    for (const entry of getEntries().slice().reverse()) {
+      if (isTlsFailure(entry)) {
+        if (entryTimeOf(entry) < since) continue;
+        tlsFailures.set(entry.id, entry);
+        if (!blockedBy && blocks(entry)) blockedBy = entry;
+      } else if (settled(entry) && matches(entry)) {
+        found.set(entry.id, entry);
+      }
+    }
 
     let timer: NodeJS.Timeout | null = null;
     const finish = (timedOut: boolean) => {
       if (timer) clearTimeout(timer);
       entryEvents.off('entry', onEntry);
       res.off('close', onClose);
-      resolve({ timedOut, entries: Array.from(found.values()).map(summarizeEntry) });
+      resolve({
+        timedOut,
+        entries: Array.from(found.values()).map(summarizeEntry),
+        ...(blockedBy && found.size < count ? { blockedBy: summarizeEntry(blockedBy) } : {}),
+        tlsFailures: Array.from(tlsFailures.values()).map(summarizeEntry),
+      });
     };
     // An exchange recorded while we wait counts even if it started before the wait did.
     const onEntry = (entry: ProxyEntry) => {
-      if (!matches(entry, { ignoreSince: true })) {
+      if (isTlsFailure(entry)) {
+        tlsFailures.set(entry.id, entry);
+        if (blocks(entry)) {
+          blockedBy = entry;
+          finish(false);
+        }
+        return;
+      }
+      if (!settled(entry) || !matches(entry, { ignoreSince: true })) {
         found.delete(entry.id);
         return;
       }
@@ -167,10 +213,36 @@ const waitForEntries = (query: Query, res: http.ServerResponse) =>
     };
     const onClose = () => finish(true);
 
-    if (found.size >= count) return finish(false);
+    if (found.size >= count || blockedBy) return finish(false);
     entryEvents.on('entry', onEntry);
     res.on('close', onClose);
     timer = setTimeout(() => finish(true), timeoutMs);
+  });
+
+/**
+ * The capture summary of a time window, once requests still in flight have had a moment to end:
+ * a program that just exited leaves requests that are aborted a few milliseconds later.
+ */
+const summarizeWhenSettled = (query: Query, res: http.ServerResponse) =>
+  new Promise<ReturnType<typeof summarizeCapture>>((resolve) => {
+    const since = parseSince(query.get('since'));
+    const settleMs = Math.min(MAX_SETTLE_MS, intParam(query, 'settleMs', 0));
+    const hasPending = () =>
+      getEntries().some((entry) => isPending(entry) && (since === null || entryTimeOf(entry) >= since));
+    let timer: NodeJS.Timeout | null = null;
+    const finish = () => {
+      if (timer) clearTimeout(timer);
+      entryEvents.off('entry', onEntry);
+      res.off('close', finish);
+      resolve(summarizeCapture(getEntries(), since));
+    };
+    const onEntry = () => {
+      if (!hasPending()) finish();
+    };
+    if (!settleMs || !hasPending()) return finish();
+    entryEvents.on('entry', onEntry);
+    res.on('close', finish);
+    timer = setTimeout(finish, settleMs);
   });
 
 const route = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<unknown> => {
@@ -215,6 +287,8 @@ const route = async (req: http.IncomingMessage, res: http.ServerResponse): Promi
 
   if (is('GET', 'wait')) return waitForEntries(query, res);
 
+  if (is('GET', 'summary')) return summarizeWhenSettled(query, res);
+
   if (is('GET', 'entries', ':id')) {
     const entry = resolveEntry(getEntries(), segments[1]);
     return buildEntryDetail(entry, intParam(query, 'maxBytes', DEFAULT_MAX_BODY_BYTES));
@@ -232,13 +306,17 @@ const route = async (req: http.IncomingMessage, res: http.ServerResponse): Promi
 
   if (is('GET', 'entries', ':id', 'curl')) {
     const entry = resolveEntry(getEntries(), segments[1]);
-    if (entry.kind === 'websocket') throw new AgentError(400, 'WebSocket connections cannot be exported as curl.');
+    if (!isHttpExchange(entry)) {
+      throw new AgentError(400, `${isTlsFailure(entry) ? 'A failed TLS handshake has no request, it' : 'WebSocket connections'} cannot be exported as curl.`);
+    }
     return { text: buildCurlCommand(entry) };
   }
 
   if (is('POST', 'entries', ':id', 'replay')) {
     const entry = resolveEntry(getEntries(), segments[1]);
-    if (entry.kind === 'websocket') throw new AgentError(400, 'WebSocket connections cannot be replayed.');
+    if (!isHttpExchange(entry)) {
+      throw new AgentError(400, `${isTlsFailure(entry) ? 'A failed TLS handshake has no request, it' : 'WebSocket connections'} cannot be replayed.`);
+    }
     const body = await readJsonBody(req);
     const headerOverrides = Array.isArray(body.headers) ? body.headers : [];
     const removed = new Set<string>((Array.isArray(body.removeHeaders) ? body.removeHeaders : []).map((name: string) => String(name).toLowerCase()));
@@ -279,7 +357,7 @@ const route = async (req: http.IncomingMessage, res: http.ServerResponse): Promi
   }
 
   if (is('GET', 'har')) {
-    const entries = selectEntries(getEntries(), queryOf(query)).filter((entry) => entry.kind !== 'websocket');
+    const entries = selectEntries(getEntries(), queryOf(query)).filter(isHttpExchange);
     return buildHarLog(entries.slice().reverse().map((entry) => buildHarEntry(entry)));
   }
 

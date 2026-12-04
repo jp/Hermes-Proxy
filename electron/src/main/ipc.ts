@@ -13,6 +13,7 @@ import { restartMitmProxy } from './proxy';
 import { repeatEntryRequest } from './replay';
 import { normalizeProxySettings, persistProxySettings } from './settings';
 import { createRequestEditorWindow } from './windows';
+import { isHttpExchange } from '../../../src/utils/capture';
 import {
   getProxySettings,
   getProxyHost,
@@ -124,7 +125,7 @@ export const registerIpcHandlers = () => {
   ipcMain.handle('proxy:repeat-request', async (_event, payload) => {
     const entryId = typeof payload === 'string' ? payload : payload?.entryId;
     const entry = entryId ? getEntryById(entryId) : null;
-    if (!entry || entry.kind === 'websocket') return false;
+    if (!entry || !isHttpExchange(entry)) return false;
     try {
       await repeatEntryRequest(entry, typeof payload === 'object' ? payload : {});
       return true;
@@ -135,7 +136,7 @@ export const registerIpcHandlers = () => {
   });
   ipcMain.handle('proxy:open-request-editor', (_event, entryId) => {
     const entry = getEntryById(entryId);
-    if (!entry || entry.kind === 'websocket') return false;
+    if (!entry || !isHttpExchange(entry)) return false;
     createRequestEditorWindow(entryId);
     return true;
   });

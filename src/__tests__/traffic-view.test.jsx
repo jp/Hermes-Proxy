@@ -261,6 +261,65 @@ describe('browser launcher', () => {
     expect(await screen.findByText(/Google Chrome is starting/)).toBeInTheDocument();
   });
 
+  it('shows requests that have no response yet, or never got one', async () => {
+    let pushEntry;
+    await renderApp({
+      getHistory: () =>
+        Promise.resolve(
+          [
+            ...ENTRIES,
+            buildEntry({ id: 'pending', path: '/slow', status: null, state: 'pending' }),
+            buildEntry({
+              id: 'aborted',
+              path: '/gone',
+              status: null,
+              state: 'failed',
+              failure: 'aborted',
+              error: 'The client closed the connection before a response was sent.',
+            }),
+            buildEntry({
+              id: 'refused',
+              kind: 'tls',
+              method: 'CONNECT',
+              host: 'pinned.example.com',
+              path: '',
+              status: null,
+              state: 'failed',
+              failure: 'tls-cert-rejected',
+              tlsAttempts: 3,
+              error: 'The client rejected the Hermes certificate for pinned.example.com.',
+              responseHeaders: {},
+            }),
+          ].reverse(),
+        ),
+      onProxyEntry: (callback) => {
+        pushEntry = callback;
+        return () => {};
+      },
+    });
+    const row = (id) => document.querySelector(`tbody tr[data-entry-id="${id}"]`);
+    const statusPill = (id) => row(id).querySelector('.pill:not(.method):not(.severity)');
+
+    expect(statusPill('pending')).toHaveTextContent('…');
+    expect(statusPill('pending')).toHaveClass('status-pending');
+    expect(statusPill('aborted')).toHaveTextContent('ERR');
+    expect(statusPill('aborted')).toHaveClass('status-bad');
+    expect(statusPill('aborted')).toHaveAttribute('title', 'The client closed the connection before a response was sent.');
+    expect(statusPill('refused')).toHaveTextContent('TLS');
+    // No request was seen for a refused handshake: the row says what happened where the path would be.
+    expect(within(row('refused')).getByText('certificate rejected by the client ×3')).toBeInTheDocument();
+
+    // The same row is updated when the response arrives.
+    act(() => pushEntry(buildEntry({ id: 'pending', path: '/slow', status: 200, state: 'complete' })));
+    await waitFor(() => expect(statusPill('pending')).toHaveTextContent('200'));
+    expect(statusPill('pending')).not.toHaveClass('status-pending');
+    expect(rowPaths()).toEqual(['a', 'b', 'c', 'pending', 'aborted', 'refused']);
+
+    const user = userEvent.setup();
+    await user.type(screen.getByLabelText('Filter traffic'), 'state:failed');
+    await waitFor(() => expect(rowPaths()).toEqual(['aborted', 'refused']));
+  });
+
   it('explains when no browser is found', async () => {
     await renderApp({ getBrowsers: () => Promise.resolve([]) });
     const user = userEvent.setup();

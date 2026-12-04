@@ -48,9 +48,35 @@ export interface Rule {
   };
 }
 
+/**
+ * Where an exchange stands. Entries are recorded as soon as the request starts, so that requests
+ * which never get a response stay visible. Absent on WebSockets and imported entries (complete).
+ */
+export type EntryState = 'pending' | 'complete' | 'failed';
+
+/** Why an exchange has no response from the server. */
+export type FailureReason =
+  /** The client went away before a response was sent. */
+  | 'aborted'
+  /** A Hermes rule closed the connection. */
+  | 'closed-by-rule'
+  /** Hermes could not reach the server, or lost it, and answered 502 itself. */
+  | 'upstream'
+  /** The client refused the Hermes certificate: untrusted CA, or certificate pinning. */
+  | 'tls-cert-rejected'
+  /** The client hung up during the TLS handshake, or right after it without sending anything. */
+  | 'tls-dropped'
+  /** Any other TLS handshake failure. */
+  | 'tls-error';
+
 export interface ProxyEntry {
   id: string;
-  kind?: 'http' | 'websocket';
+  /** 'tls' is a TLS handshake that failed: no request was ever seen, only the host is known. */
+  kind?: 'http' | 'websocket' | 'tls';
+  state?: EntryState;
+  failure?: FailureReason | null;
+  /** For kind 'tls': how many handshakes in a row failed this way for this host (they share one entry). */
+  tlsAttempts?: number;
   timestamp?: string;
   url?: string;
   referrer?: string | null;

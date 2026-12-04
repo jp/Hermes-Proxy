@@ -24,6 +24,7 @@ import {
   summarizeCacheability,
 } from './utils/http';
 import { createRule } from './utils/rules';
+import { failureLabel, isFailed, isPending, isTlsFailure } from './utils/capture';
 import { isStaticAsset, matchesFilter, parseFilter } from './utils/filter';
 import { collectIssues, severityRank } from './utils/findings';
 import { nextSort, sortEntries, type ColumnKey, type SortState } from './utils/columns';
@@ -653,8 +654,14 @@ function App() {
       const state = selected.webSocketState || 'connecting';
       return `${selected.protocol?.replace(':', '').toUpperCase() || 'WS'} ${state}${selected.status ? ` (${selected.status})` : ''}`;
     }
+    // Say how the exchange ended when there is no response to show.
+    if (isTlsFailure(selected)) return 'No request: TLS handshake refused by the client';
+    if (typeof selected.status !== 'number') {
+      if (isPending(selected)) return 'Waiting for the response…';
+      if (isFailed(selected)) return `No response: ${failureLabel(selected.failure) || 'failed'}`;
+    }
     const prefix = selected.responseHttpVersion || 'HTTP/1.1';
-    return `${prefix} ${selected.status ?? '—'}`;
+    return `${prefix} ${selected.status ?? '—'}${isPending(selected) ? ' (in progress…)' : ''}`;
   }, [selected]);
   const requestQueryEntries = useMemo(() => {
     if (!selected) return [];

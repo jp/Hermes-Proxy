@@ -1,5 +1,6 @@
 import React from 'react';
 import { headersToList, statusTone } from '../../utils/http';
+import { failureLabel, isFailed, isPending, isTlsFailure, statusLabel } from '../../utils/capture';
 import { formatBytes, formatDuration, hexDump } from '../../utils/format';
 import {
   COLUMN_LABELS,
@@ -103,6 +104,7 @@ const FILTER_HELP = [
   '  type:json       response content type',
   '  finding:cors    security finding (finding:any for all)',
   '  severity:medium finding of at least this severity',
+  '  state:failed    no response (also state:pending)',
   '  -term           exclude, e.g. -host:gstatic.com',
 ].join('\n');
 
@@ -135,6 +137,13 @@ function RiskCell({ entry }: { entry: ProxyEntry }) {
   );
 }
 
+/** Colour of the status pill: failures stand out, requests still in flight stay quiet. */
+const entryStatusTone = (entry: ProxyEntry) => {
+  if (isFailed(entry) && typeof entry.status !== 'number') return 'status-bad';
+  if (isPending(entry)) return typeof entry.status === 'number' ? `${statusTone(entry.status)} status-pending` : 'status-pending';
+  return statusTone(entry.status);
+};
+
 const TrafficRow = React.memo(function TrafficRow({
   entry,
   isSelected,
@@ -160,14 +169,23 @@ const TrafficRow = React.memo(function TrafficRow({
       )}
       {visibleColumns.status && (
         <td>
-          <span className={`pill ${statusTone(entry.status)}`} title={entry.error || undefined}>
-            {entry.status ?? (entry.error ? 'ERR' : '—')}
+          <span className={`pill ${entryStatusTone(entry)}`} title={entry.error || undefined}>
+            {statusLabel(entry)}
           </span>
         </td>
       )}
       {visibleColumns.risk && <RiskCell entry={entry} />}
       {visibleColumns.host && <td title={entry.host}>{entry.host}</td>}
-      {visibleColumns.path && <td title={entry.path}>{entry.path}</td>}
+      {visibleColumns.path &&
+        (isTlsFailure(entry) ? (
+          // No request was seen, so there is no path: say what happened instead.
+          <td className="col-muted" title={entry.error || undefined}>
+            {failureLabel(entry.failure)}
+            {(entry.tlsAttempts ?? 1) > 1 ? ` ×${entry.tlsAttempts}` : ''}
+          </td>
+        ) : (
+          <td title={entry.path}>{entry.path}</td>
+        ))}
       {visibleColumns.query && <td title={entry.query || undefined}>{entry.query || '—'}</td>}
       {visibleColumns.type && <td className="col-muted">{type || '—'}</td>}
       {visibleColumns.size && <td className="col-num">{size === null ? '—' : formatBytes(size)}</td>}

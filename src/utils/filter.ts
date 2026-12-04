@@ -1,4 +1,5 @@
 import type { ProxyEntry } from '../types';
+import { isFailed, isPending } from './capture';
 import { getHeaderValue, headersToText } from './http';
 import { CHECKS, findingMatches, getEntryFindings, isSeverity, severityRank } from './findings';
 
@@ -13,10 +14,12 @@ import { CHECKS, findingMatches, getEntryFindings, isSeverity, severityRank } fr
  *   type:json          response content-type substring
  *   finding:cors       entries with a security finding (check id or category; finding:any for all)
  *   severity:medium    entries with a finding of at least this severity (high, medium, low, info)
+ *   state:failed       no response from the server: aborted, closed by a rule, server unreachable,
+ *                      or TLS refused by the client; also state:pending and state:complete
  *   -term              negates any of the above, e.g. -host:gstatic.com
  */
 
-export type FilterField = 'method' | 'status' | 'host' | 'path' | 'type' | 'finding' | 'severity';
+export type FilterField = 'method' | 'status' | 'host' | 'path' | 'type' | 'finding' | 'severity' | 'state';
 
 export interface FilterTerm {
   field: FilterField | null;
@@ -43,6 +46,8 @@ const FIELD_ALIASES: Record<string, FilterField> = {
   f: 'finding',
   severity: 'severity',
   sev: 'severity',
+  state: 'state',
+  is: 'state',
 };
 
 const tokenize = (input: string) => {
@@ -126,6 +131,9 @@ const getHaystack = (entry: ProxyEntry) => {
     entry.webSocketState,
     String(entry.webSocketCloseCode ?? ''),
     entry.webSocketCloseReason,
+    entry.state,
+    entry.failure,
+    entry.error,
     webSocketPayload,
     headersToText(entry.requestHeaders),
     headersToText(entry.responseHeaders),
@@ -159,6 +167,21 @@ const matchTerm = (entry: ProxyEntry, term: FilterTerm) => {
       const minimum = severityRank(value);
       return getEntryFindings(entry).some((finding) => severityRank(CHECKS[finding.checkId].severity) >= minimum);
     }
+    case 'state':
+      switch (term.value.toLowerCase()) {
+        case 'pending':
+          return isPending(entry);
+        case 'failed':
+        case 'error':
+          return isFailed(entry);
+        case 'complete':
+        case 'completed':
+        case 'done':
+        case 'ok':
+          return !isPending(entry) && !isFailed(entry);
+        default:
+          return false;
+      }
     default:
       return getHaystack(entry).includes(term.value.toLowerCase());
   }

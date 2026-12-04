@@ -12,11 +12,28 @@ export interface WebSocketFrame {
   timestamp: number | null;
 }
 
+/** Where an exchange stands. Absent on WebSockets and imported entries, which count as complete. */
+export type EntryState = 'pending' | 'complete' | 'failed';
+
+/** Why an exchange has no response from the server (see electron/src/main/types.ts). */
+export type FailureReason =
+  | 'aborted'
+  | 'closed-by-rule'
+  | 'upstream'
+  | 'tls-cert-rejected'
+  | 'tls-dropped'
+  | 'tls-error';
+
 export interface ProxyEntry {
   id: string;
-  kind?: 'http' | 'websocket';
+  /** 'tls' is a TLS handshake that failed: no request was ever seen, only the host is known. */
+  kind?: 'http' | 'websocket' | 'tls';
+  state?: EntryState;
+  failure?: FailureReason | null;
+  /** For kind 'tls': how many handshakes in a row failed this way for this host (they share one entry). */
+  tlsAttempts?: number;
   method: string;
-  status?: number;
+  status?: number | null;
   protocol?: string;
   host: string;
   path: string;

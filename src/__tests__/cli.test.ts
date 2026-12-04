@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   AgentError,
   buildEntryDetail,
+  buildHostMatcher,
   buildProxyEnv,
   buildRuleFromSpec,
   entryTime,
@@ -11,10 +12,28 @@ import {
   parseSince,
   resolveEntry,
   selectEntries,
+  summarizeCapture,
   summarizeEntry,
 } from '../../electron/src/main/agent';
+import { buildTlsFailureEntry } from '../../electron/src/main/failures';
 import type { ProxyEntry } from '../../electron/src/main/types';
-import { EXIT_TIMEOUT, EXIT_USAGE, CliError, formatSummaryLine, parseCommandArgs, run, shortId } from '../../electron/src/cli';
+import {
+  EXIT_BLOCKED,
+  EXIT_TIMEOUT,
+  EXIT_USAGE,
+  CliError,
+  formatCaptureReport,
+  formatDetail,
+  formatSummaryLine,
+  parseCommandArgs,
+  run,
+  shortId,
+} from '../../electron/src/cli';
+
+const tlsFailure = (host: string, cause = 'cert-rejected', attempts = 1): ProxyEntry => ({
+  ...buildTlsFailureEntry({ failureCause: cause, tlsMetadata: { sniHostname: host }, timingEvents: { startTime: Date.parse('2026-01-01T10:00:01.000Z') } }),
+  tlsAttempts: attempts,
+});
 
 const entry = (overrides: Partial<ProxyEntry> = {}): ProxyEntry => ({
   id: '1700000000000-aaaabbbbcccc1',
@@ -117,6 +136,130 @@ describe('entry views', () => {
   });
 });
 
+describe('requests without a response', () => {
+  const pending = entry({ id: 'p-1', state: 'pending', status: null, responseBody: '', responseBodySize: 0, durationMs: null, responseHeaders: {} });
+  const aborted = entry({
+    id: 'f-1',
+    state: 'failed',
+    failure: 'aborted',
+    status: null,
+    error: 'The client closed the connection before a response was sent.',
+    responseBody: '',
+    responseBodySize: 0,
+    responseHeaders: {},
+  });
+
+  it('says so in summaries, and only then', () => {
+    expect(summarizeEntry(entry())).not.toHaveProperty('state');
+    expect(summarizeEntry(entry({ state: 'complete' }))).not.toHaveProperty('state');
+    expect(summarizeEntry(pending)).toMatchObject({ state: 'pending', status: null });
+    expect(summarizeEntry(aborted)).toMatchObject({ state: 'failed', failure: 'aborted' });
+    expect(summarizeEntry(tlsFailure('pinned.example.com', 'cert-rejected', 3))).toMatchObject({
+      kind: 'tls',
+      state: 'failed',
+      failure: 'tls-cert-rejected',
+      attempts: 3,
+      url: 'https://pinned.example.com',
+    });
+  });
+
+  it('lists them with what happened instead of a status', () => {
+    expect(formatSummaryLine(summarizeEntry(pending))).toMatch(/ \.\.\. GET  https:\/\/api\.example\.com\/v1\/items\?page=2  \[pending\]$/);
+    expect(formatSummaryLine(summarizeEntry(aborted))).toMatch(/ ERR GET  .*\[42ms, failed: aborted by the client\]$/);
+    expect(formatSummaryLine(summarizeEntry(tlsFailure('pinned.example.com', 'cert-rejected', 3)))).toMatch(
+      / TLS CONNECT https:\/\/pinned\.example\.com  \[3 handshakes, failed: certificate rejected by the client, finding:info\]$/,
+    );
+    // A response in progress has a status and is still pending.
+    expect(formatSummaryLine(summarizeEntry(entry({ state: 'pending', responseBodySize: 0, durationMs: null })))).toMatch(
+      / 200 GET  .*\[application\/json, 0B, pending\]$/,
+    );
+  });
+
+  it('shows a failed handshake without request and response sections', () => {
+    const text = formatDetail(buildEntryDetail(tlsFailure('pinned.example.com', 'closed', 2)));
+    expect(text).toContain('state: failed (TLS handshake dropped by the client), 2 handshakes');
+    expect(text).toContain('error: The client dropped the TLS connection to pinned.example.com');
+    expect(text).not.toContain('--- request');
+    expect(text).toContain('[info] HTTPS traffic not decrypted');
+    expect(formatDetail(buildEntryDetail(pending))).toContain('state: pending (no response yet)');
+  });
+
+  it('summarizes a window of traffic', () => {
+    const entries = [
+      tlsFailure('pinned.example.com', 'cert-rejected', 3),
+      tlsFailure('api.example.com', 'closed'),
+      aborted,
+      pending,
+      entry({ id: 'ok-2', host: 'cdn.example.com', protocol: 'http:' }),
+      entry({ id: 'ok-1' }),
+    ];
+    const summary = summarizeCapture(entries);
+    expect(summary).toMatchObject({ requests: 4, completed: 2, pending: 1, failed: 1, decryptedTls: 3 });
+    expect(summary.hosts).toEqual([
+      { host: 'api.example.com', requests: 3 },
+      { host: 'cdn.example.com', requests: 1 },
+    ]);
+    expect(summary.failures).toEqual([
+      { id: 'f-1', method: 'GET', url: 'https://api.example.com/v1/items?page=2', failure: 'aborted', error: aborted.error },
+    ]);
+    expect(summary.tlsFailures).toEqual([
+      { host: 'pinned.example.com', failure: 'tls-cert-rejected', attempts: 3, requests: 0, certificateRefused: true },
+      { host: 'api.example.com', failure: 'tls-dropped', attempts: 1, requests: 3, certificateRefused: true },
+    ]);
+    // Only what progressed in the window counts.
+    expect(summarizeCapture(entries, Date.parse('2026-01-01T10:00:00.500Z'))).toMatchObject({ requests: 0, tlsFailures: [{}, {}] });
+  });
+
+  it('matches a failed handshake against the hosts a filter names', () => {
+    const refused = tlsFailure('api.example.com');
+    expect(buildHostMatcher('method:POST host:api.example.com')?.(refused)).toBe(true);
+    expect(buildHostMatcher('host:*.example.com -host:api.example.com')?.(refused)).toBe(false);
+    expect(buildHostMatcher('host:other.test')?.(refused)).toBe(false);
+    // Nothing to go by without a host term.
+    expect(buildHostMatcher('method:POST path:/checkout')).toBeNull();
+    expect(buildHostMatcher('-host:cdn.example.com')).toBeNull();
+  });
+});
+
+describe('capture report', () => {
+  const summary = (entries: ProxyEntry[]) => summarizeCapture(entries);
+
+  it('says when nothing reached the proxy', () => {
+    expect(formatCaptureReport(summary([]))).toEqual([
+      'no traffic from this command reached the proxy. Either it made no requests, or it does not use HTTP_PROXY / HTTPS_PROXY.',
+    ]);
+  });
+
+  it('counts what was captured and names what failed', () => {
+    const lines = formatCaptureReport(
+      summary([
+        entry({ id: '1700-ffff0001', state: 'failed', failure: 'upstream', status: 502, error: 'x' }),
+        entry({ id: 'ok-2', host: 'cdn.example.com' }),
+        entry({ id: 'ok-1' }),
+      ]),
+    );
+    expect(lines[0]).toBe('3 requests captured: api.example.com (2), cdn.example.com (1). 1 failed.');
+    expect(lines[1]).toBe('  failed ffff0001 GET https://api.example.com/v1/items?page=2: server unreachable');
+    expect(lines).toHaveLength(2);
+  });
+
+  it('points at an untrusted CA when no HTTPS was decrypted', () => {
+    const lines = formatCaptureReport(summary([tlsFailure('api.example.com', 'closed', 2)]));
+    expect(lines[0]).toBe('no request was captured.');
+    expect(lines[1]).toBe(
+      'TLS not decrypted for api.example.com: TLS handshake dropped by the client (2 handshakes), nothing sent to it was captured.',
+    );
+    expect(lines[2]).toContain('does not trust the Hermes CA');
+  });
+
+  it('points at pinning when other HTTPS traffic was decrypted', () => {
+    const lines = formatCaptureReport(summary([tlsFailure('pinned.example.com'), entry()]));
+    expect(lines[0]).toBe('1 request captured: api.example.com (1).');
+    expect(lines[1]).toContain('TLS not decrypted for pinned.example.com: certificate rejected by the client (1 handshake)');
+    expect(lines[2]).toContain('pins certificates');
+  });
+});
+
 describe('replay headers', () => {
   it('replaces case-insensitively and keeps the rest', () => {
     expect(mergeReplayHeaders({ Accept: 'a', Cookie: 'old' }, [{ name: 'cookie', value: 'new' }])).toEqual([
@@ -188,6 +331,48 @@ describe('hermes CLI', () => {
     const cli = harness({ 'GET /wait': { timedOut: true, entries: [] } });
     expect(await cli.exec('wait', 'host:example.com', '--timeout', '2')).toBe(EXIT_TIMEOUT);
     expect(cli.calls[0].query).toMatchObject({ filter: 'host:example.com', timeoutMs: 2000 });
+  });
+
+  it('gives up a wait when the client refuses TLS for the awaited host', async () => {
+    const blockedBy = summarizeEntry(tlsFailure('api.example.com'));
+    const cli = harness({ 'GET /wait': { timedOut: false, entries: [], blockedBy, tlsFailures: [blockedBy] } });
+    expect(await cli.exec('wait', 'host:api.example.com', 'method:POST')).toBe(EXIT_BLOCKED);
+    expect(cli.err[0]).toContain('Gave up waiting: The client rejected the Hermes certificate for api.example.com');
+  });
+
+  it('mentions refused handshakes when a wait times out', async () => {
+    const refused = summarizeEntry(tlsFailure('api.example.com'));
+    const cli = harness({ 'GET /wait': { timedOut: true, entries: [], tlsFailures: [refused] } });
+    expect(await cli.exec('wait', 'path:/checkout', '--timeout', '1')).toBe(EXIT_TIMEOUT);
+    expect(cli.err[1]).toContain('gave up on TLS for api.example.com');
+  });
+
+  it('reports what a command sent through the proxy, and keeps its exit code', async () => {
+    const responses = { 'GET /env': { env: { HERMES_TEST_MARKER: 'through-proxy' } }, 'GET /summary': summarizeCapture([]) };
+    const exitWith = (code: number) => `process.exit(process.env.HERMES_TEST_MARKER === 'through-proxy' ? ${code} : 99)`;
+
+    const cli = harness(responses);
+    expect(await cli.exec('run', '--', process.execPath, '-e', exitWith(7))).toBe(7);
+    expect(cli.calls[1]).toMatchObject({ method: 'GET', pathname: '/summary', query: { settleMs: 1000 } });
+    expect(Number(cli.calls[1].query?.since)).toBeGreaterThan(Date.now() - 60_000);
+    expect(cli.err).toEqual([
+      'hermes: no traffic from this command reached the proxy. Either it made no requests, or it does not use HTTP_PROXY / HTTPS_PROXY.',
+    ]);
+
+    // Without "--" everything is the command; --quiet is only read before it.
+    const bare = harness(responses);
+    expect(await bare.exec('run', process.execPath, '-e', exitWith(0))).toBe(0);
+    expect(bare.err).toHaveLength(1);
+    const quiet = harness(responses);
+    expect(await quiet.exec('run', '--quiet', '--', process.execPath, '-e', exitWith(3))).toBe(3);
+    expect(quiet.err).toEqual([]);
+    expect(quiet.calls.map((call) => call.pathname)).toEqual(['/env']);
+  });
+
+  it('never lets the report change the outcome of the command', async () => {
+    const cli = harness({ 'GET /env': { env: {} } });
+    expect(await cli.exec('run', '--', process.execPath, '-e', 'process.exit(5)')).toBe(5);
+    expect(cli.err).toEqual([]);
   });
 
   it('sends replay modifications', async () => {

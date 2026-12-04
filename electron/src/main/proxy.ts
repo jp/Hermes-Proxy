@@ -1,8 +1,9 @@
 import path from 'path';
 import { app } from 'electron';
 import { getLocal } from 'mockttp';
-import { buildEntry } from './entries';
+import { buildEntry, newEntryId } from './entries';
 import { ensureHermesCa } from './ca';
+import { createTlsFailureTracker, describeAbort, describeUpstreamFailure } from './failures';
 import { broadcastCaReady, broadcastEndpointReady, broadcastEntry, broadcastPortReady } from './broadcast';
 import { HERMES_HOSTNAME } from './browsers';
 import { buildLandingResponse, isHermesHost } from './landing';
@@ -10,17 +11,40 @@ import { PROXY_PORT_START } from './constants';
 import { applyHeaderOverrides } from './headers';
 import { getLocalNetworkIp } from './network';
 import { buildRuleShortCircuitResponse, matchRule } from './rules';
-import type { ProxyEntry, WebSocketFrame } from './types';
+import type { EntryState, FailureReason, ProxyEntry, WebSocketFrame } from './types';
 import {
+  getEntryById,
   getProxyInstance,
   getProxyPort,
   getProxySettings,
   getRules,
   setCaCertPath,
+  hasEntry,
   setProxyHost,
   setProxyInstance,
   setProxyPort,
 } from './state';
+
+/** How long a response may stay in progress before its status is shown on the still-pending entry. */
+const SLOW_RESPONSE_MS = 250;
+
+/** A request Hermes has seen and not yet settled: its entry is `pending` until a response, an abort or a failure. */
+interface PendingExchange {
+  requestId: string;
+  entryId: string;
+  target: URL;
+  request: any;
+  requestBody: Buffer;
+  /** Request headers a rule replaced, known for sure once the exchange has settled. */
+  headersOverride: Array<{ name: string; value: string }> | null;
+  requestStartAt: number | null;
+  requestEndAt: number | null;
+  /** Status and headers, once the response has started. */
+  responseHead: { status: number | null; headers: Record<string, string | string[]>; httpVersion: string | null; startAt: number | null } | null;
+  /** False when the pending entry was dropped because capture was paused. */
+  recorded: boolean;
+  slowResponseTimer: NodeJS.Timeout | null;
+}
 
 const normalizeHeaders = (headers: any) => {
   if (!headers) return {};
@@ -257,17 +281,72 @@ export const startMitmProxy = async () => {
   });
   const listenHost = proxySettings.listenOnAllInterfaces ? '0.0.0.0' : '127.0.0.1';
 
-  const pendingRequests = new Map<
-    string,
-    {
-      request: any;
-      requestBody: Buffer;
-      requestHeadersOverride?: Array<{ name: string; value: string }> | null;
-      requestStartAt: number | null;
-      requestEndAt: number | null;
-    }
-  >();
+  const pendingRequests = new Map<string, PendingExchange>();
+  // What a rule did to a request, by request id. Kept apart from the pending exchanges because the
+  // rule callback can run before mockttp announces the request.
+  const ruleEffects = new Map<string, { headersOverride?: Array<{ name: string; value: string }>; closedByRule?: string }>();
   const webSocketEntries = new Map<string, ProxyEntry>();
+  const nextTlsFailureEntry = createTlsFailureTracker(getEntryById);
+
+  /** The entry for an exchange as it stands now, or with the given outcome. */
+  const exchangeEntry = (
+    exchange: PendingExchange,
+    outcome: {
+      state: EntryState;
+      failure?: FailureReason | null;
+      error?: string | null;
+      status?: number | null;
+      responseHeaders?: Record<string, string | string[]>;
+      responseBody?: Buffer;
+      responseHttpVersion?: string | null;
+      responseStartAt?: number | null;
+      responseEndAt?: number | null;
+    },
+  ) => {
+    const head = exchange.responseHead;
+    const responseStartAt = outcome.responseStartAt ?? head?.startAt ?? null;
+    const responseEndAt = outcome.responseEndAt ?? null;
+    return buildEntry({
+      id: exchange.entryId,
+      state: outcome.state,
+      failure: outcome.failure ?? null,
+      error: outcome.error || undefined,
+      target: exchange.target,
+      request: {
+        method: exchange.request?.method || '',
+        headers: normalizeHeaders(exchange.request?.headers),
+        httpVersion: exchange.request?.httpVersion,
+      },
+      requestHeadersOverride: exchange.headersOverride ?? ruleEffects.get(exchange.requestId)?.headersOverride ?? null,
+      status: outcome.status ?? head?.status ?? null,
+      responseHeaders: outcome.responseHeaders ?? head?.headers ?? {},
+      requestBody: exchange.requestBody,
+      responseBody: outcome.responseBody ?? Buffer.alloc(0),
+      responseHttpVersion: outcome.responseHttpVersion ?? head?.httpVersion ?? null,
+      durationMs: computeDurationMs(exchange.requestStartAt, responseEndAt),
+      requestStartAt: exchange.requestStartAt,
+      requestEndAt: exchange.requestEndAt,
+      responseStartAt,
+      responseEndAt,
+    });
+  };
+
+  /**
+   * Takes an exchange out of the pending set and returns it with what a rule did to it.
+   * Null when it is unknown, or when its entry was deleted meanwhile.
+   */
+  const settleExchange = (requestId: string) => {
+    const exchange = pendingRequests.get(requestId);
+    const effects = ruleEffects.get(requestId) || {};
+    ruleEffects.delete(requestId);
+    if (!exchange) return null;
+    pendingRequests.delete(requestId);
+    if (exchange.slowResponseTimer) clearTimeout(exchange.slowResponseTimer);
+    // Shown as pending, then deleted (or cleared) by the user: do not bring it back.
+    if (exchange.recorded && !hasEntry(exchange.entryId)) return null;
+    exchange.headersOverride = effects.headersOverride ?? null;
+    return { exchange, effects };
+  };
 
   // http(s)://hermes.proxy/ is answered by Hermes itself (landing page for launched browsers).
   // Registered first so it wins over the pass-through rule below.
@@ -304,38 +383,134 @@ export const startMitmProxy = async () => {
       };
       const activeRule = getRules().find((rule) => matchRule(rule, requestInfo));
       if (!activeRule) return undefined;
+      const requestId = String(req.id ?? '');
       if (activeRule.actions.type === 'delay' && activeRule.actions.delayMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, activeRule.actions.delayMs));
       }
       if (activeRule.actions.type === 'overrideHeaders' && activeRule.actions.overrideHeaders.length) {
-        req._overrideHeaders = activeRule.actions.overrideHeaders;
+        ruleEffects.set(requestId, { headersOverride: activeRule.actions.overrideHeaders });
         const nextHeaders = applyHeaderOverrides(requestHeaders, activeRule.actions.overrideHeaders);
         return { headers: nextHeaders };
       }
       const shortCircuitResponse = buildRuleShortCircuitResponse(activeRule);
-      if (shortCircuitResponse) return shortCircuitResponse;
+      if (shortCircuitResponse) {
+        if (shortCircuitResponse.response === 'close') ruleEffects.set(requestId, { closedByRule: activeRule.name || 'unnamed' });
+        return shortCircuitResponse;
+      }
       return undefined;
     },
   });
   await proxy.forAnyWebSocket().thenPassThrough();
 
-  await proxy.on('request', async (req: any) => {
-    const requestBody = req.body?.buffer ?? Buffer.alloc(0);
+  // Headers received: the request is recorded right away, as pending. Whatever happens next
+  // (response, abort, nothing at all) is then visible instead of leaving no trace.
+  await proxy.on('request-initiated', async (req: any) => {
+    const requestId = String(req.id ?? '');
+    if (!requestId) return;
+    const requestHeaders = normalizeHeaders(req.headers);
+    let target: URL;
+    try {
+      target = new URL(toAbsoluteRequestUrl(req, requestHeaders));
+    } catch (err) {
+      return;
+    }
+    if (isHermesHost(target.hostname)) return;
     const timingEvents = req.timingEvents || {};
     const requestStartAt =
       toEventEpochMs(timingEvents, 'startTimestamp') ??
       toEpochMs(timingEvents.startTime) ??
       Date.now();
-    const requestEndAt =
-      toEventEpochMs(timingEvents, 'bodyReceivedTimestamp') ??
-      requestStartAt;
-    pendingRequests.set(String(req.id ?? req.requestId ?? `${Date.now()}-${Math.random()}`), {
+    const exchange: PendingExchange = {
+      requestId,
+      entryId: newEntryId(),
+      target,
       request: req,
-      requestBody,
-      requestHeadersOverride: req._overrideHeaders ?? null,
+      requestBody: Buffer.alloc(0),
+      headersOverride: null,
       requestStartAt,
-      requestEndAt,
+      requestEndAt: null,
+      responseHead: null,
+      recorded: false,
+      slowResponseTimer: null,
+    };
+    pendingRequests.set(requestId, exchange);
+    exchange.recorded = broadcastEntry(exchangeEntry(exchange, { state: 'pending' }));
+  });
+
+  // Body received.
+  await proxy.on('request', async (req: any) => {
+    const exchange = pendingRequests.get(String(req.id ?? ''));
+    if (!exchange) return;
+    exchange.request = req;
+    exchange.requestBody = req.body?.buffer ?? Buffer.alloc(0);
+    exchange.requestEndAt = toEventEpochMs(req.timingEvents, 'bodyReceivedTimestamp') ?? exchange.requestStartAt;
+    // Only worth an update when there is a body to show.
+    if (exchange.requestBody.length && hasEntry(exchange.entryId)) {
+      broadcastEntry(exchangeEntry(exchange, { state: 'pending' }));
+    }
+  });
+
+  // Status and headers sent to the client, body still to come. A response that takes a while
+  // (a download, an event stream) shows its status meanwhile; quick ones just complete.
+  await proxy.on('response-initiated', async (res: any) => {
+    const exchange = pendingRequests.get(String(res.id ?? ''));
+    if (!exchange) return;
+    exchange.responseHead = {
+      status: typeof res.statusCode === 'number' ? res.statusCode : null,
+      headers: normalizeHeaders(res.headers),
+      httpVersion: exchange.request?.httpVersion ?? null,
+      startAt: toEventEpochMs(res.timingEvents, 'headersSentTimestamp') ?? Date.now(),
+    };
+    exchange.slowResponseTimer = setTimeout(() => {
+      exchange.slowResponseTimer = null;
+      if (pendingRequests.get(String(res.id)) === exchange && hasEntry(exchange.entryId)) {
+        broadcastEntry(exchangeEntry(exchange, { state: 'pending' }));
+      }
+    }, SLOW_RESPONSE_MS);
+  });
+
+  // The request ended without a complete response: the client went away, a rule closed the
+  // connection, or the connection broke. mockttp sends no `response` event in that case.
+  await proxy.on('abort', async (req: any) => {
+    const requestId = String(req.id ?? '');
+    const abortedAt = toEventEpochMs(req.timingEvents, 'abortedTimestamp') ?? Date.now();
+    const webSocketEntry = webSocketEntries.get(requestId);
+    const settled = settleExchange(requestId);
+    if (settled) {
+      const { exchange, effects } = settled;
+      const { failure, error } = describeAbort(req.error, {
+        ruleName: effects.closedByRule,
+        responseStarted: Boolean(exchange.responseHead),
+      });
+      broadcastEntry(exchangeEntry(exchange, { state: 'failed', failure, error, responseEndAt: abortedAt }));
+      return;
+    }
+
+    if (!webSocketEntry) return;
+    webSocketEntries.delete(requestId);
+    if (!hasEntry(requestId)) return;
+    const neverOpened = webSocketEntry.webSocketState === 'connecting';
+    broadcastEntry({
+      ...webSocketEntry,
+      ...(neverOpened ? { state: 'failed' as const, failure: 'aborted' as const } : {}),
+      webSocketState: 'closed',
+      webSocketCloseCode: neverOpened ? webSocketEntry.webSocketCloseCode ?? null : 1006,
+      error: neverOpened
+        ? 'The connection was closed before the WebSocket upgrade completed.'
+        : 'The WebSocket connection was lost without a close frame.',
+      responseEndAt: abortedAt,
+      durationMs: computeDurationMs(webSocketEntry.requestStartAt, abortedAt),
+      timingReceiveMs: computeDurationMs(webSocketEntry.responseStartAt, abortedAt),
     });
+  });
+
+  // The client gave up on the TLS handshake (it does not trust the Hermes CA, or pins the server
+  // certificate). There is no request to show, only the host: without an entry, traffic to that
+  // host would be missing with nothing to say why.
+  await proxy.on('tls-client-error', async (failure: any) => {
+    const entry = nextTlsFailureEntry(failure || {});
+    if (isHermesHost(entry.host)) return;
+    broadcastEntry(entry);
   });
 
   await proxy.on('websocket-request', async (req: any) => {
@@ -464,69 +639,64 @@ export const startMitmProxy = async () => {
       timingReceiveMs: computeDurationMs(currentEntry.responseStartAt, closedAt),
     };
 
-    webSocketEntries.set(streamId, nextEntry);
+    webSocketEntries.delete(streamId);
     broadcastEntry(nextEntry);
   });
 
   await proxy.on('response', async (res: any) => {
     const requestId = String(res.id ?? res.requestId ?? '');
-    const pending = pendingRequests.get(requestId);
-    if (requestId) {
-      pendingRequests.delete(requestId);
-    }
-    const request = pending?.request;
-    const requestBody = pending?.requestBody ?? request?.body?.buffer ?? Buffer.alloc(0);
-    const requestHeaders = normalizeHeaders(request?.headers);
     const responseHeaders = normalizeHeaders(res.headers);
-    const responseBody = res.body?.buffer ?? Buffer.alloc(0);
     const timingEvents = res.timingEvents || {};
-    const requestStartAt =
-      pending?.requestStartAt ??
-      toEventEpochMs(timingEvents, 'startTimestamp') ??
-      toEpochMs(timingEvents.startTime) ??
-      (request ? Date.now() : null);
-    const requestEndAt =
-      pending?.requestEndAt ??
-      toEventEpochMs(timingEvents, 'bodyReceivedTimestamp') ??
-      requestStartAt;
+
+    // A WebSocket request answered with a plain HTTP response: the server refused the upgrade.
+    const webSocketEntry = webSocketEntries.get(requestId);
+    if (webSocketEntry) {
+      webSocketEntries.delete(requestId);
+      if (!hasEntry(requestId)) return;
+      const refusedAt = toEventEpochMs(timingEvents, 'responseSentTimestamp') ?? Date.now();
+      broadcastEntry({
+        ...webSocketEntry,
+        status: typeof res.statusCode === 'number' ? res.statusCode : null,
+        responseHeaders,
+        webSocketState: 'closed',
+        error: `The server refused the WebSocket upgrade${typeof res.statusCode === 'number' ? ` (HTTP ${res.statusCode})` : ''}.`,
+        responseStartAt: refusedAt,
+        responseEndAt: refusedAt,
+        durationMs: computeDurationMs(webSocketEntry.requestStartAt, refusedAt),
+      });
+      return;
+    }
+
+    const settled = settleExchange(requestId);
+    if (!settled) return;
+    const { exchange } = settled;
+    exchange.requestEndAt =
+      exchange.requestEndAt ?? toEventEpochMs(timingEvents, 'bodyReceivedTimestamp') ?? exchange.requestStartAt;
     const responseStartAt =
       toEventEpochMs(timingEvents, 'headersSentTimestamp') ??
       toEventEpochMs(timingEvents, 'bodyReceivedTimestamp') ??
-      requestEndAt;
+      exchange.requestEndAt;
     const responseEndAt =
       toEventEpochMs(timingEvents, 'responseSentTimestamp') ??
       toEventEpochMs(timingEvents, 'bodyReceivedTimestamp') ??
       responseStartAt;
+    const status = typeof res.statusCode === 'number' ? res.statusCode : null;
+    // A response Hermes made up because it could not reach the server must not read as the server's.
+    const upstreamFailure = describeUpstreamFailure(res.tags, status);
 
     try {
-      const urlValue = toAbsoluteRequestUrl(request, requestHeaders);
-      if (!urlValue) return;
-      const target = new URL(urlValue);
-      if (isHermesHost(target.hostname)) return;
-      const durationMs =
-        typeof responseEndAt === 'number' && typeof requestStartAt === 'number'
-          ? Math.max(0, responseEndAt - requestStartAt)
-          : null;
       broadcastEntry(
-        buildEntry({
-          target,
-          request: {
-            method: request?.method || '',
-            headers: requestHeaders,
-            httpVersion: request?.httpVersion,
-          },
-          requestHeadersOverride: pending?.requestHeadersOverride ?? null,
-          status: res.statusCode,
+        exchangeEntry(exchange, {
+          state: upstreamFailure ? 'failed' : 'complete',
+          failure: upstreamFailure?.failure,
+          error: upstreamFailure?.error,
+          status,
           responseHeaders,
-          requestBody,
-          responseBody,
+          responseBody: res.body?.buffer ?? Buffer.alloc(0),
           responseHttpVersion: res.httpVersion,
-          durationMs,
-          requestStartAt,
-          requestEndAt,
           responseStartAt,
           responseEndAt,
-        })
+        }),
       );
     } catch (err) {
       console.error('Failed to record proxy response', err);
