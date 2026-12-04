@@ -196,7 +196,7 @@ const purgeLeafCertificates = (certsDir: string, keysDir: string) => {
   const certs = fs.readdirSync(certsDir);
   certs.forEach((fileName) => {
     if (!fileName.endsWith('.pem')) return;
-    if (fileName === 'ca.pem') return;
+    if (fileName === 'ca.pem' || fileName === 'ca.previous.pem') return;
     try {
       fs.unlinkSync(path.join(certsDir, fileName));
     } catch (err) {
@@ -213,6 +213,53 @@ const purgeLeafCertificates = (certsDir: string, keysDir: string) => {
       // Keep startup resilient even if a stale file can't be removed.
     }
   });
+};
+
+const issueCaCertificate = (publicKey: unknown, privateKey: unknown, notBefore: Date, notAfter: Date) => {
+  const cert = forge.pki.createCertificate();
+  cert.publicKey = publicKey as any;
+  cert.serialNumber = randomSerialNumber();
+  cert.validity.notBefore = notBefore;
+  cert.validity.notAfter = notAfter;
+  cert.setSubject(CA_SUBJECT);
+  cert.setIssuer(CA_SUBJECT);
+  cert.setExtensions(CA_EXTENSIONS);
+  cert.sign(privateKey as any, forge.md.sha256.create());
+  return cert;
+};
+
+/**
+ * Clients that check certificates strictly (Python 3.13 and later, by default) refuse a CA whose
+ * Basic Constraints and Key Usage are not marked critical. CAs made by earlier versions were not.
+ */
+const isStrictCa = (certPem: string) => {
+  try {
+    const cert = forge.pki.certificateFromPem(certPem);
+    const constraints = cert.getExtension('basicConstraints') as { critical?: boolean } | null;
+    const usage = cert.getExtension('keyUsage') as { critical?: boolean } | null;
+    return Boolean(constraints?.critical && usage?.critical);
+  } catch (err) {
+    return false;
+  }
+};
+
+/**
+ * Issues the CA certificate again with the same key, name and dates, so that it passes strict checks.
+ * Certificates signed by the CA stay valid for whoever trusts the earlier certificate (the system
+ * keychain, a browser): the chain is matched on the name and the key, which do not change. The earlier
+ * certificate is kept next to the new one.
+ */
+const reissueCaCertificate = (certPath: string, certPem: string, privateKeyPem: string) => {
+  const previous = forge.pki.certificateFromPem(certPem);
+  const privateKey = forge.pki.privateKeyFromPem(privateKeyPem);
+  const cert = issueCaCertificate(
+    previous.publicKey,
+    privateKey,
+    previous.validity.notBefore,
+    previous.validity.notAfter,
+  );
+  fs.writeFileSync(path.join(path.dirname(certPath), 'ca.previous.pem'), certPem);
+  fs.writeFileSync(certPath, forge.pki.certificateToPem(cert));
 };
 
 export const ensureHermesCa = async (caDir: string) => {
@@ -240,6 +287,7 @@ export const ensureHermesCa = async (caDir: string) => {
             format: 'pem',
           });
           fs.writeFileSync(publicKeyPath, publicKeyPem);
+          if (!isStrictCa(pemText)) reissueCaCertificate(certPath, pemText, pkcs8Pem);
           return;
         }
       } catch (err) {
@@ -259,17 +307,11 @@ export const ensureHermesCa = async (caDir: string) => {
       resolve(keyPair);
     });
   });
-  const cert = forge.pki.createCertificate();
-  cert.publicKey = keys.publicKey;
-  cert.serialNumber = randomSerialNumber();
-  cert.validity.notBefore = new Date();
-  cert.validity.notBefore.setDate(cert.validity.notBefore.getDate() - 1);
-  cert.validity.notAfter = new Date();
-  cert.validity.notAfter.setFullYear(cert.validity.notBefore.getFullYear() + 10);
-  cert.setSubject(CA_SUBJECT);
-  cert.setIssuer(CA_SUBJECT);
-  cert.setExtensions(CA_EXTENSIONS);
-  cert.sign(keys.privateKey, forge.md.sha256.create());
+  const notBefore = new Date();
+  notBefore.setDate(notBefore.getDate() - 1);
+  const notAfter = new Date();
+  notAfter.setFullYear(notBefore.getFullYear() + 10);
+  const cert = issueCaCertificate(keys.publicKey, keys.privateKey, notBefore, notAfter);
 
   fs.writeFileSync(certPath, forge.pki.certificateToPem(cert));
   const pkcs8Pem = toPkcs8Pem(forge.pki.privateKeyToPem(keys.privateKey));
